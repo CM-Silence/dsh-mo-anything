@@ -51,7 +51,7 @@ function strictContext(tools, registered) {
   return fake;
 }
 
-test('every image tool registers under the DSH output contract', async (t) => {
+test('every media tool registers under the DSH output contract', async (t) => {
   const home = makeHome();
   const previousHome = process.env.DSH_HOME;
   t.after(() => {
@@ -66,7 +66,7 @@ test('every image tool registers under the DSH output contract', async (t) => {
 
   assert.deepEqual(
     registered.map((tool) => tool.name).sort(),
-    ['mo_image_edit', 'mo_image_generate', 'mo_image_settings']
+    ['mo_audio_generate', 'mo_image_edit', 'mo_image_generate', 'mo_image_settings', 'mo_media_settings', 'mo_video_generate']
   );
 });
 

@@ -1,5 +1,7 @@
 # runtime output
 generated-images/
+generated-audio/
+generated-videos/
 *.log
 
 # local sandboxes

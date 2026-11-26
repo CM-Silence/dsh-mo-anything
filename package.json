@@ -1,7 +1,7 @@
 {
-  "name": "dsh-mo-image",
-  "version": "1.0.5",
-  "description": "DSH plugin: generate and edit images with model-aware prompt guidance over an OpenAI-compatible image model",
+  "name": "dsh-mo-anything",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness plugin for image generation and editing, audio generation, and video generation",
   "type": "module",
   "main": "lib/index.js",
   "icon": "./icon.png",
@@ -24,6 +24,7 @@
     "icon.png",
     "cordis.patch.yml",
     "CHANGELOG.md",
+    "THIRD-PARTY-NOTICES.md",
     "README.md"
   ],
   "engines": {
@@ -31,18 +32,19 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/CM-Silence/dsh-mo-image.git"
+    "url": "git+https://github.com/CM-Silence/dsh-mo-anything.git"
   },
-  "homepage": "https://github.com/CM-Silence/dsh-mo-image#readme",
+  "homepage": "https://github.com/CM-Silence/dsh-mo-anything#readme",
   "bugs": {
-    "url": "https://github.com/CM-Silence/dsh-mo-image/issues"
+    "url": "https://github.com/CM-Silence/dsh-mo-anything/issues"
   },
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
     "image",
-    "openai-images"
+    "audio",
+    "video"
   ],
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.0.5"

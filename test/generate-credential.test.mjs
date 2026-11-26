@@ -93,7 +93,8 @@ test('generation resolves the key from the credentials service without a config 
   const result = await generate.execute({ prompt: 'a small test image', model: 'gpt-image-2.5-flare', quality: 'low', size: '2048x2048' }, exec);
   assert.ok(result.path);
   assert.equal(path.dirname(result.path), path.join(worktree, 'generated-images'));
-  assert.equal(existsSync(path.join(state, 'out', path.basename(result.path))), false);
+  const fallbackDir = path.join(home, 'mo-anything', 'out', 'generated-images');
+  assert.equal(existsSync(path.join(fallbackDir, path.basename(result.path))), false);
   assert.deepEqual(readFileSync(result.path), Buffer.from(PNG_1PX, 'base64'));
   assert.ok(captured);
   const body = JSON.parse(captured.init.body);
@@ -116,7 +117,7 @@ test('generation resolves the key from the credentials service without a config 
   assert.match(generate.output.render({}, oversized)[0].text, /\(http[^)]+\/api\/mo-image\/preview\//);
 
   const script = await generate.execute({ prompt: 'output outside a chat session' }, { signal: exec.signal });
-  assert.equal(path.dirname(script.path), path.join(state, 'out'));
+  assert.equal(path.dirname(script.path), fallbackDir);
   const url = /!\[[^\]]*\]\((http[^)]+)\)/.exec(generate.output.render({}, script)[0].text);
   assert.ok(url, 'calls without a workspace retain signed previews');
   const previewRoute = routes.find((route) => route.path === '/api/mo-image/preview');
@@ -132,20 +133,17 @@ test('generation resolves the key from the credentials service without a config 
   }));
   await once(server, 'listening');
   const href = 'http://127.0.0.1:' + server.address().port + new URL(url[1]).pathname;
-  const legacyHref = new URL('/api/mo-image/preview/' + encodeURIComponent(path.basename(script.path)), href);
   const bytes = Buffer.concat([Buffer.from(PNG_1PX, 'base64'), Buffer.alloc(192 * 1024)]);
   writeFileSync(script.path, bytes);
-  for (const link of [href, legacyHref]) {
-    const anonymous = await originalFetch(link);
-    assert.equal(anonymous.status, 401);
-    assert.deepEqual(await anonymous.json(), { ok: false, error: 'unauthorized' });
+  const anonymous = await originalFetch(href);
+  assert.equal(anonymous.status, 401);
+  assert.deepEqual(await anonymous.json(), { ok: false, error: 'unauthorized' });
 
-    const res = await originalFetch(link, { headers: previewHeaders });
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get('content-length'), String(bytes.length));
-    assert.deepEqual(Buffer.from(await res.arrayBuffer()), bytes);
-    assert.equal(await handled, true);
-  }
+  const res = await originalFetch(href, { headers: previewHeaders });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-length'), String(bytes.length));
+  assert.deepEqual(Buffer.from(await res.arrayBuffer()), bytes);
+  assert.equal(await handled, true);
 
   await t.test('an interrupted preview finishes its handler without writing the rest of the file', { timeout: 5000 }, async (previewTest) => {
     const length = 16 * 1024 * 1024;

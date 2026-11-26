@@ -57,7 +57,7 @@ test('apply registers tools, the prompt section and runtime skills', async (t) =
   assert.equal(status.key.source, 'config');
   assert.equal(status.capabilities.maxRefs, 16);
 
-  assert.equal(tools.length, 3);
+  assert.equal(tools.length, 6);
   const generate = tools.find((tool) => tool.name === 'mo_image_generate');
   const edit = tools.find((tool) => tool.name === 'mo_image_edit');
   const settings = tools.find((tool) => tool.name === 'mo_image_settings');
@@ -123,12 +123,12 @@ test('apply registers tools, the prompt section and runtime skills', async (t) =
     assert.ok(editingSkill.content.includes(word));
   }
   assert.match(generationSkill.description, /提示词/);
-  assert.equal(routes.length, 8);
+  assert.equal(routes.length, 11);
   assert.ok(routes.some((route) => route.path === '/api/mo-image/comfy/analyze'),
     'the settings page needs the analyze route to confirm a workflow mapping');
   assert.ok(routes.some((route) => route.path === '/api/mo-image/comfy/params'),
     'the settings page needs the params route to list literal inputs as parameter candidates');
-  assert.deepEqual(routes.map((route) => route.path).sort(), ['/api/mo-image/comfy/analyze', '/api/mo-image/comfy/params', '/api/mo-image/config', '/api/mo-image/detect-model-rule', '/api/mo-image/detect-protocol', '/api/mo-image/models', '/api/mo-image/preview', '/api/mo-image/update']);
+  assert.deepEqual(routes.map((route) => route.path).sort(), ['/api/mo-anything/config', '/api/mo-anything/files', '/api/mo-anything/models', '/api/mo-image/comfy/analyze', '/api/mo-image/comfy/params', '/api/mo-image/config', '/api/mo-image/detect-model-rule', '/api/mo-image/detect-protocol', '/api/mo-image/models', '/api/mo-image/preview', '/api/mo-image/update']);
 
   await t.test('all HTTP routes require DSH admission before entering their handlers', async () => {
     const rejected = {
@@ -167,13 +167,21 @@ test('apply registers tools, the prompt section and runtime skills', async (t) =
     provided.set('connection', { requestRejection() { throw new Error('service offline'); } });
     assert.equal((await enter(configRoute, rejected)).status, 503);
 
-    // 0.2.3 already authenticates the request before the handler and supplies its live Peer.
-    provided.delete('connection');
     const owner = { principal: { kind: 'owner' }, signal: new AbortController().signal };
     const guest = { ...owner, principal: { kind: 'guest' } };
+    const getConfig = { method: 'GET', headers: { host: 'localhost' } };
+    provided.set('connection', {
+      admit(request) { return { peer: request === rejected ? guest : owner }; },
+      requestRejection() { assert.fail('the legacy fallback must not run if admission provides a peer'); }
+    });
+    assert.equal((await enter(configRoute, rejected)).status, 403);
+    assert.equal((await enter(configRoute, getConfig)).status, 200);
+
+    // Newer hosts supply the live Peer before entering the handler.
+    provided.delete('connection');
     assert.equal((await enter(configRoute, rejected, guest)).status, 403);
     assert.equal((await enter(configRoute, rejected, { ...owner, signal: AbortSignal.abort() })).status, 401);
-    const response = await enter(configRoute, { method: 'GET', headers: { host: 'localhost' } }, owner);
+    const response = await enter(configRoute, getConfig, owner);
     assert.equal(response.status, 200);
     assert.equal(response.body.config.providers[0].key, undefined);
   });
