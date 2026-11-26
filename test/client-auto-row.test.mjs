@@ -9,6 +9,7 @@ async function loadClientSeat(config = { providers: [], active: { providerId: ''
   let hooks = [];
   let hookIndex = 0;
   let overrides = new Map();
+  let renderingPicker = false;
 
   const React = {
     createElement(type, props, ...children) { return { type, props: props || {}, children }; },
@@ -16,7 +17,7 @@ async function loadClientSeat(config = { providers: [], active: { providerId: ''
     useState(initial) {
       const index = hookIndex++;
       if (!(index in hooks)) {
-        const value = overrides.has(index)
+        const value = renderingPicker && overrides.has(index)
           ? overrides.get(index)
           : (typeof initial === 'function' ? initial() : initial);
         hooks[index] = value;
@@ -97,6 +98,7 @@ async function loadClientSeat(config = { providers: [], active: { providerId: ''
     if (typeof node.type === 'function') {
       hooks = [];
       hookIndex = 0;
+      renderingPicker = node.type.name === 'MediaModelPicker';
       const output = node.type(node.props || {});
       return renderElement(output);
     }
@@ -108,8 +110,7 @@ async function loadClientSeat(config = { providers: [], active: { providerId: ''
   }
 
   function openPanel(panel) {
-    // OfficialImageSeat's hook order starts at open, then panel.
-    overrides = new Map([[0, true], [1, panel]]);
+    overrides = new Map([[0, true], [2, panel]]);
     const seatElement = seat({});
     return renderElement(seatElement);
   }
@@ -138,11 +139,11 @@ function collectText(node, out = []) {
 test('no configured models hides the Auto row and shows the empty hint', async () => {
   const seat = await loadClientSeat();
   const text = collectText(seat.openModelPanel()).join(' ');
-  assert.doesNotMatch(text, /(^|\s)Auto(\s|$)/);
+  assert.doesNotMatch(text, /(^|\s)自动(\s|$)/);
   assert.match(text, /还没有模型，去“设置 → 生图模型”添加/);
 });
 
-test('the home panel names the active model instead of showing its id', async () => {
+test('image settings identify the active model by its display name', async () => {
   const seat = await loadClientSeat({
     providers: [{
       id: 'p1', name: 'Test', baseUrl: 'https://api.test/v1', key: '',
@@ -152,12 +153,12 @@ test('the home panel names the active model instead of showing its id', async ()
     active: { providerId: 'p1', model: 'gpt-image-2.5-flare' },
     defaults: {}
   });
-  const text = collectText(seat.openPanel('home')).join(' ');
+  const text = collectText(seat.openPanel('settings')).join(' ');
   assert.match(text, /Flare Image/);
   assert.doesNotMatch(text, /gpt-image-2\.5-flare/, 'the model id is only for parameters, never for display');
 });
 
-test('the home panel falls back to the id when a model has no display name', async () => {
+test('image settings show the active model ID when it has no display name', async () => {
   const seat = await loadClientSeat({
     providers: [{
       id: 'p1', name: 'Test', baseUrl: 'https://api.test/v1', key: '',
@@ -167,7 +168,7 @@ test('the home panel falls back to the id when a model has no display name', asy
     active: { providerId: 'p1', model: 'gpt-image-2.5-flare' },
     defaults: {}
   });
-  const text = collectText(seat.openPanel('home')).join(' ');
+  const text = collectText(seat.openPanel('settings')).join(' ');
   assert.match(text, /gpt-image-2\.5-flare/);
 });
 

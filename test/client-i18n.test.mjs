@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { BUILTIN_LOCALES, BEGIN_MARKER, END_MARKER } from '../scripts/build-locales.mjs';
 
 const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
-const NS = 'dsh-mo-image';
+const NS = 'dsh-mo-anything';
 
 function loadClient(ctxExtras = {}) {
   let loaded = null;
