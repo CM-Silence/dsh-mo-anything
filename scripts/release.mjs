@@ -17,11 +17,10 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { compareVersions, isHiddenPrerelease, parseChangelogFor } from '../lib/update.js';
+import { compareVersions, isHiddenPrerelease, NPM_NAME, parseChangelogFor } from '../lib/update.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PACKAGE_PATH = path.join(ROOT, 'package.json');
-const REPO = 'CM-Silence/dsh-mo-image';
 // 允许明确指定 vX.Y.Z / vX.Y.Z-a1 / vX.Y.Z-b2 / vX.Y.Z-rc1（示例里的版本样式）。
 const SEMVER = /^v?(\d+)\.(\d+)\.(\d+)(?:-((?:a|b|rc)\d+))?$/;
 const BRANCH = 'master';
@@ -50,7 +49,7 @@ export function parseArgs(argv) {
 
 /**
  * npm 的 dist-tag：预发布发到 next，正式版才顶掉 latest，
- * 免得 `npm i dsh-mo-image` 的人装到 rc。
+ * 保持默认安装指向正式版。
  * @param {string} version
  * @returns {'next'|'latest'}
  */
@@ -215,7 +214,7 @@ function collectCommits(sinceTag, ref = 'HEAD') {
 }
 
 /** 用 token 走 REST API 建 Release：脚本写到临时文件再执行，避免命令行引号问题。 */
-function createReleaseWithToken(tag, notes, prerelease) {
+function createReleaseWithToken(repo, tag, notes, prerelease) {
   const dir = os.tmpdir();
   const payload = path.join(dir, `dsh-release-${Date.now()}.json`);
   const script = path.join(dir, `dsh-release-${Date.now()}.mjs`);
@@ -225,7 +224,7 @@ function createReleaseWithToken(tag, notes, prerelease) {
     'const [file] = process.argv.slice(2);',
     `const token = String(process.env.GITHUB_TOKEN || '').trim();`,
     `const body = readFileSync(file, 'utf8');`,
-    `const response = await fetch('https://api.github.com/repos/${REPO}/releases', {`,
+    `const response = await fetch('https://api.github.com/repos/${repo}/releases', {`,
     "  method: 'POST',",
     "  headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'content-type': 'application/json' },",
     '  body',
@@ -254,21 +253,27 @@ export function createRelease(version, notes, options = {}) {
   // 已装用户也就不会收到更新提示。rc 照常发布。
   const prerelease = isHiddenPrerelease(version);
   if (options.dryRun) return true;
-  const file = path.join(os.tmpdir(), `dsh-mo-image-${tag}.md`);
+  const origin = capture('git', ['remote', 'get-url', 'origin']);
+  const repo = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?$/i.exec(origin)?.[1];
+  if (!repo) {
+    console.error('origin does not identify a GitHub repository.');
+    return false;
+  }
+  const file = path.join(os.tmpdir(), `${NPM_NAME}-${tag}.md`);
   writeFileSync(file, notes + '\n', 'utf8');
   try {
     const gh = ghReady();
     if (gh) {
-      const args = ['release', 'create', tag, '--verify-tag', '--title', tag, '--notes-file', file];
+      const args = ['release', 'create', tag, '--repo', repo, '--verify-tag', '--title', tag, '--notes-file', file];
       if (prerelease) args.push('--prerelease');
       return run(gh, args).status === 0;
     }
-    if (String(process.env.GITHUB_TOKEN || '').trim()) return createReleaseWithToken(tag, notes, prerelease);
+    if (String(process.env.GITHUB_TOKEN || '').trim()) return createReleaseWithToken(repo, tag, notes, prerelease);
     const hint = prerelease ? '\n（这是 alpha/beta，记得在页面上勾选 "Set as a pre-release"）' : '';
     console.log(`\ntag ${tag} 已经推送，但没找到可用的 GitHub 凭据。${hint}`);
     if (hasGhInstalled()) console.log('检测到 gh 已安装但没登录：先在终端跑 gh auth login，再执行下面的补建命令。');
     console.log(`打开这个地址，正文粘贴下面的内容，点 Create release：`);
-    console.log(`  https://github.com/${REPO}/releases/new?tag=${tag}&title=${tag}\n`);
+    console.log(`  https://github.com/${repo}/releases/new?tag=${tag}&title=${tag}\n`);
     console.log('----- 正文开始 -----');
     console.log(notes);
     console.log('----- 正文结束 -----\n');

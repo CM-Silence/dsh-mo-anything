@@ -20,7 +20,7 @@ function makeService(overrides = {}) {
   const updates = [];
   const removed = [];
   const logs = [];
-  const bundles = [{ name: 'dsh-mo-image', source: 'github:CM-Silence/dsh-mo-image' }];
+  const bundles = [{ name: 'dsh-mo-anything', source: 'github:CM-Silence/dsh-mo-anything' }];
   const pluginManager = {
     async listBundles() { return overrides.bundles || bundles; },
     async installBundle(spec, options) {
@@ -65,7 +65,7 @@ test('refresh turns a newer release into available', async () => {
   assert.equal(status.current, '0.3.1');
   assert.equal(status.latest, '0.4.0');
   assert.equal(status.notes, '- 新');
-  assert.equal(status.url, 'https://www.npmjs.com/package/dsh-mo-image/v/0.4.0');
+  assert.equal(status.url, 'https://www.npmjs.com/package/dsh-mo-anything/v/0.4.0');
   assert.equal(status.installable, true);
 });
 
@@ -91,14 +91,14 @@ test('apply installs the npm version spec and writes a marker', async () => {
   await service.settled();
   assert.equal(installs.length, 1);
   assert.equal(installs[0].spec, UPDATE_SPEC('0.4.0'));
-  assert.equal(installs[0].spec, 'dsh-mo-image@0.4.0');
+  assert.equal(installs[0].spec, 'dsh-mo-anything@0.4.0');
   assert.equal(typeof installs[0].options.requestId, 'string');
   assert.equal(installs[0].options.enabled, true);
   assert.equal(installs[0].options.registry, UPDATE_REGISTRY);
 });
 
 test('apply refuses local link installs', async () => {
-  const { service, installs } = makeService({ bundles: [{ name: 'dsh-mo-image', source: 'link:F:/repo/dsh-mo-image' }] });
+  const { service, installs } = makeService({ bundles: [{ name: 'dsh-mo-anything', source: 'link:F:/repo/dsh-mo-anything' }] });
   await service.refresh();
   assert.equal(service.status().installable, false);
   const out = await service.apply('0.4.0');
@@ -113,7 +113,7 @@ test('apply falls back to removeBundle on already-installed', async () => {
   await service.refresh();
   await service.apply('0.4.0');
   await service.settled();
-  assert.deepEqual(removed, ['dsh-mo-image']);
+  assert.deepEqual(removed, ['dsh-mo-anything']);
   assert.equal(installs.length, 2);
   assert.equal(installs[0].spec, installs[1].spec);
   assert.ok(installs.every(({ options }) => options.registry === UPDATE_REGISTRY));
@@ -133,7 +133,7 @@ test('hydrate reports done once and clears the marker', async () => {
 test('apply resolves a plugin manager that becomes available later', async () => {
   const installs = [];
   const manager = {
-    async listBundles() { return [{ name: 'dsh-mo-image', source: 'github:CM-Silence/dsh-mo-image' }]; },
+    async listBundles() { return [{ name: 'dsh-mo-anything', source: 'github:CM-Silence/dsh-mo-anything' }]; },
     async installBundle(spec) { installs.push(spec); return { result: { application: 'restart-required' } }; },
     async removeBundle() {}
   };
@@ -154,7 +154,7 @@ test('apply resolves a plugin manager that becomes available later', async () =>
   const out = await service.apply('0.4.0');
   assert.deepEqual(out, { ok: true });
   await service.settled();
-  assert.deepEqual(installs, ['dsh-mo-image@0.4.0']);
+  assert.deepEqual(installs, ['dsh-mo-anything@0.4.0']);
 });
 
 test('hydrate drops a marker that no longer matches the installed version', async () => {
@@ -188,13 +188,13 @@ test('a finished update is not installed twice', async () => {
 test('a registry install updates through updateBundle instead of installing over', async () => {
   for (const source of [{ updatable: true }, { update: 'registry' }]) {
     const { service, updates, installs } = makeService({
-      bundles: [{ name: 'dsh-mo-image', source: '^0.3.1', ...source }]
+      bundles: [{ name: 'dsh-mo-anything', source: '^0.3.1', ...source }]
     });
     await service.refresh();
     await service.apply('0.4.0');
     await service.settled();
     assert.equal(updates.length, 1);
-    assert.equal(updates[0].name, 'dsh-mo-image');
+    assert.equal(updates[0].name, 'dsh-mo-anything');
     assert.equal(updates[0].version, '0.4.0');
     assert.equal(typeof updates[0].options.requestId, 'string');
     assert.equal(updates[0].options.registry, UPDATE_REGISTRY);
@@ -205,19 +205,19 @@ test('a registry install updates through updateBundle instead of installing over
 
 test('a git install is upgraded through the npm spec', async () => {
   const { service, updates, installs } = makeService({
-    bundles: [{ name: 'dsh-mo-image', source: 'github:CM-Silence/dsh-mo-image', updatable: false }]
+    bundles: [{ name: 'dsh-mo-anything', source: 'github:CM-Silence/dsh-mo-anything', updatable: false }]
   });
   await service.refresh();
   await service.apply('0.4.0');
   await service.settled();
   assert.equal(updates.length, 0);
   assert.equal(installs.length, 1);
-  assert.equal(installs[0].spec, 'dsh-mo-image@0.4.0');
+  assert.equal(installs[0].spec, 'dsh-mo-anything@0.4.0');
 });
 
 test('a failed npm install after the removal restores the git install and says so', async () => {
   const { service, installs, removed } = makeService({
-    bundles: [{ name: 'dsh-mo-image', source: 'github:CM-Silence/dsh-mo-image#v0.3.1', updatable: false }],
+    bundles: [{ name: 'dsh-mo-anything', source: 'github:CM-Silence/dsh-mo-anything#v0.3.1', updatable: false }],
     installBehaviors: [
       Object.assign(new Error('already there'), { code: 'already-installed' }),
       new Error('registry down'),
@@ -227,11 +227,11 @@ test('a failed npm install after the removal restores the git install and says s
   await service.refresh();
   await service.apply('0.4.0');
   await service.settled();
-  assert.deepEqual(removed, ['dsh-mo-image']);
+  assert.deepEqual(removed, ['dsh-mo-anything']);
   assert.deepEqual(installs.map((item) => item.spec), [
-    'dsh-mo-image@0.4.0',
-    'dsh-mo-image@0.4.0',
-    'github:CM-Silence/dsh-mo-image#v0.3.1'
+    'dsh-mo-anything@0.4.0',
+    'dsh-mo-anything@0.4.0',
+    'github:CM-Silence/dsh-mo-anything#v0.3.1'
   ]);
   assert.equal(installs[2].options.enabled, true);
   assert.ok(installs.every(({ options }) => options.registry === UPDATE_REGISTRY));
@@ -242,7 +242,7 @@ test('a failed npm install after the removal restores the git install and says s
 
 test('an install reported as failed after the removal also restores the git install', async () => {
   const { service, installs } = makeService({
-    bundles: [{ name: 'dsh-mo-image', source: 'github:CM-Silence/dsh-mo-image#v0.3.1', updatable: false }],
+    bundles: [{ name: 'dsh-mo-anything', source: 'github:CM-Silence/dsh-mo-anything#v0.3.1', updatable: false }],
     installBehaviors: [
       Object.assign(new Error('already there'), { code: 'already-installed' }),
       'failed-result',
@@ -252,13 +252,13 @@ test('an install reported as failed after the removal also restores the git inst
   await service.refresh();
   await service.apply('0.4.0');
   await service.settled();
-  assert.equal(installs.at(-1).spec, 'github:CM-Silence/dsh-mo-image#v0.3.1');
+  assert.equal(installs.at(-1).spec, 'github:CM-Silence/dsh-mo-anything#v0.3.1');
   assert.equal(service.status().error, 'update.failedRestored');
 });
 
 test('when the git restore also fails the status reports a broken install', async () => {
   const { service, installs } = makeService({
-    bundles: [{ name: 'dsh-mo-image', source: 'github:CM-Silence/dsh-mo-image#v0.3.1', updatable: false }],
+    bundles: [{ name: 'dsh-mo-anything', source: 'github:CM-Silence/dsh-mo-anything#v0.3.1', updatable: false }],
     installBehaviors: [
       Object.assign(new Error('already there'), { code: 'already-installed' }),
       new Error('registry down'),
@@ -276,7 +276,7 @@ test('when the git restore also fails the status reports a broken install', asyn
 
 test('a first install that never got as far as removing keeps the raw error', async () => {
   const { service, installs, removed } = makeService({
-    bundles: [{ name: 'dsh-mo-image', source: 'github:CM-Silence/dsh-mo-image#v0.3.1', updatable: false }],
+    bundles: [{ name: 'dsh-mo-anything', source: 'github:CM-Silence/dsh-mo-anything#v0.3.1', updatable: false }],
     installBehaviors: [new Error('offline')]
   });
   await service.refresh();

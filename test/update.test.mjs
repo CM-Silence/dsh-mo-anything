@@ -28,11 +28,11 @@ test('tagToVersion strips the v prefix and rejects non versions', () => {
 });
 
 test('classifySource separates local links from installable specs', () => {
-  assert.equal(classifySource('link:F:/repo/dsh-mo-image'), 'link');
+  assert.equal(classifySource('link:F:/repo/dsh-mo-anything'), 'link');
   assert.equal(classifySource('file:C:\\repo'), 'link');
-  assert.equal(classifySource('github:CM-Silence/dsh-mo-image'), 'git');
-  assert.equal(classifySource('git+https://github.com/CM-Silence/dsh-mo-image.git'), 'git');
-  assert.equal(classifySource('https://github.com/CM-Silence/dsh-mo-image/archive/refs/tags/v0.4.0.tar.gz'), 'tarball');
+  assert.equal(classifySource('github:CM-Silence/dsh-mo-anything'), 'git');
+  assert.equal(classifySource('git+https://github.com/CM-Silence/dsh-mo-anything.git'), 'git');
+  assert.equal(classifySource('https://github.com/CM-Silence/dsh-mo-anything/archive/refs/tags/v0.4.0.tar.gz'), 'tarball');
   assert.equal(classifySource(undefined), 'unknown');
   assert.equal(classifySource(''), 'unknown');
 });
@@ -59,7 +59,7 @@ test('readMarker treats broken json as absent and clearMarker removes the file',
 });
 
 test('fetchLatestVersion only checks npmmirror, including when the mirror fails', async () => {
-  const mirrorUrl = 'https://registry.npmmirror.com/dsh-mo-image/latest';
+  const mirrorUrl = 'https://registry.npmmirror.com/dsh-mo-anything/latest';
   const checked = [];
   const request = async (url, { redirect }) => {
     checked.push(url);
@@ -68,7 +68,7 @@ test('fetchLatestVersion only checks npmmirror, including when the mirror fails'
   };
   const viaMirror = await fetchLatestVersion({ request });
   assert.equal(viaMirror.version, '0.4.2');
-  assert.match(viaMirror.url, /npmjs\.com\/package\/dsh-mo-image\/v\/0\.4\.2/);
+  assert.match(viaMirror.url, /npmjs\.com\/package\/dsh-mo-anything\/v\/0\.4\.2/);
   const reasons = [];
   const none = await fetchLatestVersion({ request, onError: (reason) => reasons.push(reason) });
   assert.equal(none, null);
@@ -79,7 +79,7 @@ test('fetchLatestVersion only checks npmmirror, including when the mirror fails'
 test('alpha and beta versions are never offered as an update', async (t) => {
   const server = createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ name: 'dsh-mo-image', version: '0.9.0-b2' }));
+    res.end(JSON.stringify({ name: 'dsh-mo-anything', version: '0.9.0-b2' }));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());

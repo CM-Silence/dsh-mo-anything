@@ -46,7 +46,7 @@ test('the update route reports status and starts an install', async (t) => {  co
   const routes = [];
   const installs = [];
   const pluginManager = {
-    async listBundles() { return [{ name: 'dsh-mo-image', source: 'github:CM-Silence/dsh-mo-image' }]; },
+    async listBundles() { return [{ name: 'dsh-mo-anything', source: 'github:CM-Silence/dsh-mo-anything' }]; },
     async installBundle(spec, options) {
       installs.push({ spec, options });
       return { result: { changed: true, application: 'restart-required' } };
@@ -102,7 +102,7 @@ test('the update route reports status and starts an install', async (t) => {  co
   assert.equal(secondBody.state, 'available');
   assert.equal(secondBody.latest, NEXT);
   assert.equal(secondBody.notes, '- 新功能');
-  assert.ok(requests.includes('http://npm-mirror.test/dsh-mo-image/latest'));
+  assert.ok(requests.includes('http://npm-mirror.test/dsh-mo-anything/latest'));
   assert.ok(requests.some((url) => url.includes('/CHANGELOG.md')));
 
   const applyRes = makeRes();
@@ -112,7 +112,7 @@ test('the update route reports status and starts an install', async (t) => {  co
   assert.equal(JSON.parse(applyRes.body).ok, true);
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(installs.length, 1);
-  assert.equal(installs[0].spec, `dsh-mo-image@${NEXT}`);
+  assert.equal(installs[0].spec, `dsh-mo-anything@${NEXT}`);
   assert.equal(installs[0].options.registry, 'http://npm-mirror.test');
 
   const ackRes = makeRes();
@@ -129,7 +129,9 @@ test('a finished update is reported on the first status read after a restart', a
     version: 1, providers: [], active: { providerId: '', model: '' }, defaults: {}
   }), 'utf8');
   // 上一次更新留下的标记：装的是当前这个版本，说明已经装好了。
-  writeFileSync(path.join(state, 'update.json'), JSON.stringify({ from: '0.2.0', to: CURRENT, startedAt: 1 }), 'utf8');
+  const mediaState = path.join(home, 'mo-anything');
+  mkdirSync(mediaState, { recursive: true });
+  writeFileSync(path.join(mediaState, 'update.json'), JSON.stringify({ from: '0.2.0', to: CURRENT, startedAt: 1 }), 'utf8');
   process.env.DSH_HOME = home;
 
   const routes = [];
