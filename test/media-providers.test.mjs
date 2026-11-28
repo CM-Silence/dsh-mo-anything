@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateMedia, MEDIA_PRESETS } from '../lib/media-providers.js';
+import { mediaOptions } from '../lib/media-config.js';
+import { generateMedia, MEDIA_PRESETS, listMediaModels, mediaAudioType, mediaModelIdOf, mediaOptionSpec, videoImageModes, validMediaPath } from '../lib/media-providers.js';
 
 function mockedProvider(providerId, responses, args = {}) {
   const calls = [];
@@ -36,16 +37,64 @@ test('ComfyUI audio and video submit the saved workflow and download the request
       Response.json({}),
       Response.json({ 'local-job': { status: { status_str: 'success' }, outputs: {
         1: { images: [{ filename: 'preview.png', type: 'temp' }] },
-        2: { [kind]: [{ filename, subfolder: 'saved items', type: 'output' }] }
+        2: { [kind]: [
+          { filename: 'also-generated.webm', type: 'output' },
+          { filename, subfolder: 'saved items', type: 'output' }
+        ] }
       } } }),
       content()
-    ], { model: 'local-model', prompt: 'A "quoted" prompt\n{{model}}', workflow });
+    ], { model: 'local-model', prompt: 'A "quoted" prompt\n{{model}}', workflow, workflowFormat: extension });
     assert.equal((await run.result).extension, extension);
     assert.deepEqual(run.calls[0].body.prompt[1].inputs, { text: 'A "quoted" prompt\n{{model}}', checkpoint: 'local-model' });
     assert.deepEqual(run.calls.map((call) => call.url), [
       'http://127.0.0.1:8188/prompt', 'http://127.0.0.1:8188/history/local-job', 'http://127.0.0.1:8188/history/local-job',
       'http://127.0.0.1:8188/view?filename=' + filename + '&subfolder=saved+items&type=output'
     ]);
+  }
+});
+
+test('Runway Seedance uses ordered keyframes or reference images according to their role', async () => {
+  const frames = ['first', 'last'].map((label) => ({ contentType: 'image/png', buffer: Buffer.from(label) }));
+  const uris = frames.map(({ buffer }) => `data:image/png;base64,${buffer.toString('base64')}`);
+  const responses = () => [Response.json({ id: 'clip' }),
+    Response.json({ status: 'SUCCEEDED', output: ['https://cdn.test/clip.mp4'] }), video()];
+  const interpolation = mockedProvider('runway-seedance', responses(), { images: frames, imageMode: 'first_last_frames' });
+  await interpolation.result;
+  assert.match(interpolation.calls[0].url, /\/image_to_video$/);
+  assert.deepEqual(interpolation.calls[0].body.promptImage, [{ uri: uris[0], position: 'first' }, { uri: uris[1], position: 'last' }]);
+  const guidance = mockedProvider('runway-seedance', responses(), { images: frames, model: 'seedance2_5_flash' });
+  await guidance.result;
+  assert.match(guidance.calls[0].url, /\/text_to_video$/);
+  assert.deepEqual(guidance.calls[0].body.references, uris.map((uri) => ({ uri })));
+});
+
+test('Wan 3 and Google Omni put reference images in their native input structures', async () => {
+  const image = { contentType: 'image/png', buffer: Buffer.from('frame') };
+  const data = image.buffer.toString('base64');
+  const wan = mockedProvider('dashscope-wan3', [Response.json({ output: { task_id: 'clip' } }),
+    Response.json({ output: { task_status: 'SUCCEEDED', video_url: 'https://cdn.test/clip.mp4' } }), video()], {
+    baseUrl: 'https://workspace.test/api/v1', images: [image], imageMode: 'reference'
+  });
+  await wan.result;
+  assert.deepEqual(wan.calls[0].body.input, {
+    prompt: 'Test prompt', media: [{ type: 'reference_image', url: `data:image/png;base64,${data}` }]
+  });
+  const omni = mockedProvider('google-video', [googleOutput('video', { data })], { images: [image] });
+  await omni.result;
+  assert.deepEqual(omni.calls[0].body.input, [{ type: 'image', data, mime_type: 'image/png' }, { type: 'text', text: 'Test prompt' }]);
+  assert.equal(omni.calls[0].body.generation_config.video_config.task, 'image_to_video');
+  const tooLong = mockedProvider('google-video', [], { images: [image, image], imageMode: 'first_last_frames', options: { duration: 15 } });
+  await assert.rejects(tooLong.result, /最长 10 秒/);
+});
+
+test('custom media protocols accept the base route and single-slash relative paths', () => {
+  for (const kind of ['audio', 'video']) {
+    assert.equal(MEDIA_PRESETS['custom-' + kind].label, 'Custom');
+    assert.equal(MEDIA_PRESETS['custom-' + kind].labelKey, 'form.customProtocol');
+  }
+  for (const route of ['/', '/render?format=raw', '/models']) assert.ok(validMediaPath(route), route);
+  for (const route of ['', 'models', '//example.test', '/with space', '/bad#fragment', '/bad\\path']) {
+    assert.equal(validMediaPath(route), false, route);
   }
 });
 
@@ -69,6 +118,113 @@ test('custom JSON media supports a binary file, a download URL and Base64', asyn
     assert.deepEqual(run.calls[0].body, { nested: [{ model: 'custom-model', caption: 'Say Test prompt' }] });
     if (responseType === 'url') assert.deepEqual(run.calls[1].headers, {});
   }
+});
+
+test('custom returns infer the file type from downloaded filenames, MIME and bytes', async () => {
+  const request = { path: '/generate', body: '{"prompt":"{{prompt}}","format":"webm"}' };
+  const webm = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.from('webm')]);
+  const responseAt = { data: { file: 'https://cdn.test/result.webm?signature=test' } };
+  const fromUrl = mockedProvider('custom-video', [
+    Response.json(responseAt), new Response(Buffer.from('video bytes'), { headers: { 'Content-Type': 'application/octet-stream' } })
+  ], { model: 'clip', request: { ...request, responseType: 'url', responsePath: 'data.file' }, baseUrl: 'https://custom.test' });
+  assert.equal((await fromUrl.result).extension, 'webm');
+  assert.equal(fromUrl.calls[0].body.format, 'webm');
+  assert.equal(fromUrl.calls[1].url, responseAt.data.file);
+
+  const fromHeader = mockedProvider('custom-video', [
+    new Response(Buffer.from('video bytes'), { headers: {
+      'Content-Type': 'application/octet-stream', 'Content-Disposition': "attachment; filename*=UTF-8''clip%20final.mov"
+    } })
+  ], { model: 'clip', request: { ...request, responseType: 'binary' }, baseUrl: 'https://custom.test' });
+  assert.equal((await fromHeader.result).extension, 'mov');
+
+  const fromMime = mockedProvider('custom-audio', [
+    new Response(Buffer.from('audio bytes'), { headers: { 'Content-Type': 'audio/x-wav' } })
+  ], { model: 'voice', request: { ...request, responseType: 'binary' }, baseUrl: 'https://custom.test' });
+  assert.equal((await fromMime.result).extension, 'wav');
+
+  const fromBytes = mockedProvider('custom-video', [
+    new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(webm.subarray(0, 3));
+      controller.enqueue(webm.subarray(3));
+      controller.close();
+    } }), { headers: { 'Content-Type': 'application/octet-stream' } })
+  ], { model: 'clip', request: { ...request, responseType: 'binary', format: 'mp4' }, baseUrl: 'https://custom.test', streamOutput: true });
+  const streamed = await fromBytes.result;
+  assert.equal(streamed.extension, 'webm');
+  assert.deepEqual(Buffer.from(await new Response(streamed.stream).arrayBuffer()), webm);
+
+  const fromBase64 = mockedProvider('custom-video', [Response.json({ media: webm.toString('base64') })],
+    { model: 'clip', request: { ...request, responseType: 'base64', responsePath: 'media' }, baseUrl: 'https://custom.test' });
+  assert.equal((await fromBase64.result).extension, 'webm');
+
+  const unknown = mockedProvider('custom-video', [new Response(Buffer.from('unknown'))],
+    { model: 'clip', request: { ...request, responseType: 'binary' }, baseUrl: 'https://custom.test' });
+  await assert.rejects(unknown.result, /identify a supported video file/);
+});
+
+test('built-in protocols can override the final HTTP or completed job response', async () => {
+  const wav = Buffer.from('RIFF0000WAVE');
+  const voice = mockedProvider('openai-compatible-speech', [
+    Response.json({ payload: { wave: wav.toString('base64') } })
+  ], { model: 'speech', baseUrl: 'https://custom.test/v1', output: { responseType: 'base64', responsePath: 'payload.wave' } });
+  const output = await voice.result;
+  assert.equal(output.extension, 'wav');
+  assert.deepEqual(output.bytes, wav);
+  assert.equal(voice.calls.length, 1);
+  assert.match(voice.calls[0].url, /\/audio\/speech$/);
+
+  const clip = mockedProvider('runway', [
+    Response.json({ id: 'clip' }),
+    Response.json({ status: 'RUNNING' }),
+    Response.json({ status: 'SUCCEEDED', result: { file: 'https://assets.test/clip.mov' } }),
+    new Response(Buffer.from('video bytes'))
+  ], { output: { responseType: 'url', responsePath: 'result.file' } });
+  assert.equal((await clip.result).extension, 'mov');
+  assert.deepEqual(clip.calls.map(({ method }) => method), ['POST', 'GET', 'GET', 'GET']);
+  assert.equal(clip.calls.filter(({ url }) => url.endsWith('/tasks/clip')).length, 2);
+
+  const invalid = mockedProvider('runway', [], { output: { responseType: 'binary' } });
+  await assert.rejects(invalid.result, /return format supported by this protocol/);
+  assert.equal(invalid.calls.length, 0);
+});
+
+test('custom video uses the selected image input format and expands JSON array placeholders', async () => {
+  const image = { contentType: 'image/png', buffer: Buffer.from('frame') };
+  const base64 = image.buffer.toString('base64');
+  const url = 'https://images.test/start.png';
+  const spec = { model: 'custom', baseUrl: 'https://custom.test', request: {
+    path: '/generate', body: '{"model":"{{model}}","first":"{{image}}","references":"{{images}}","hint":"{{prompt}}"}',
+    responseType: 'binary', format: 'mp4'
+  } };
+  for (const [imageInput, pictures, expected] of [
+    ['url', [{ url }], url], ['base64', [image], base64], ['data-url', [image], `data:image/png;base64,${base64}`]
+  ]) {
+    const run = mockedProvider('custom-video', [video()], { ...spec, imageInput, images: pictures });
+    await run.result;
+    assert.deepEqual(run.calls[0].body, { model: 'custom', first: expected, references: [expected], hint: 'Test prompt' });
+  }
+  const textOnly = mockedProvider('custom-video', [video()], { ...spec, imageInput: 'url' });
+  await textOnly.result;
+  assert.deepEqual(textOnly.calls[0].body, { model: 'custom', first: null, references: [], hint: 'Test prompt' });
+  await assert.rejects(mockedProvider('custom-video', [], { ...spec, images: [image] }).result, /不支持图生视频/);
+});
+
+test('custom reference JSON merges nested fields and is only applied when images are supplied', async () => {
+  const image = { contentType: 'image/png', buffer: Buffer.from('frame'), url: 'https://images.test/start.png' };
+  const base64 = image.buffer.toString('base64');
+  const spec = { model: 'custom', baseUrl: 'https://custom.test', imageInput: 'json',
+    request: { path: '/generate', body: '{"input":{"prompt":"{{prompt}}","parameters":{"duration":5}}}', responseType: 'binary', format: 'mp4' },
+    imageInputJson: '{"input":{"image_url":"{{image_url}}","references":"{{images_base64}}","parameters":{"source":"image"}}}'
+  };
+  const withImages = mockedProvider('custom-video', [video()], { ...spec, images: [image, image] });
+  await withImages.result;
+  assert.deepEqual(withImages.calls[0].body, { input: {
+    prompt: 'Test prompt', image_url: image.url, references: [base64, base64], parameters: { duration: 5, source: 'image' }
+  } });
+  const withoutImages = mockedProvider('custom-video', [video()], spec);
+  await withoutImages.result;
+  assert.deepEqual(withoutImages.calls[0].body, { input: { prompt: 'Test prompt', parameters: { duration: 5 } } });
 });
 
 test('ElevenLabs speech and music use model and settings in the correct fields', async () => {
@@ -113,15 +269,20 @@ test('MiniMax decodes hex audio and chooses instrumental or lyric generation fro
   assert.equal(speech.calls[0].url, 'https://api.minimax.io/v1/t2a_v2');
   assert.equal(speech.calls[0].body.voice_setting.speed, 1.2);
 
-  const instrumental = mockedProvider('minimax-music', [miniMaxAudio()]);
+  const instrumental = mockedProvider('minimax-music', [miniMaxAudio()], { options: { instrumental: true } });
   await instrumental.result;
   assert.equal(instrumental.calls[0].body.is_instrumental, true);
   assert.equal(instrumental.calls[0].body.lyrics_optimizer, false);
 
-  const singing = mockedProvider('minimax-music', [miniMaxAudio()], { options: { instrumental: false } });
+  const singing = mockedProvider('minimax-music', [miniMaxAudio()]);
   await singing.result;
   assert.equal(singing.calls[0].body.is_instrumental, false);
   assert.equal(singing.calls[0].body.lyrics_optimizer, true);
+
+  const lyrics = mockedProvider('minimax-music', [miniMaxAudio()], { options: { lyrics: 'A song of the sea' } });
+  await lyrics.result;
+  assert.equal(lyrics.calls[0].body.lyrics, 'A song of the sea');
+  assert.equal(lyrics.calls[0].body.lyrics_optimizer, false);
 });
 
 test('Google speech uses Interactions and returns its WAV data', async () => {
@@ -206,6 +367,136 @@ test('custom speech can use a local compatible endpoint without credentials', as
   assert.equal(custom.calls[0].headers.Authorization, undefined);
 });
 
+test('media options use the same scalar constraints when saved and submitted', async () => {
+  const invalid = [
+    ['openai-compatible-speech', 'voice', 'x'.repeat(2049)],
+    ['openai-compatible-speech', 'instructions', 'x'.repeat(4097)],
+    ['openai-compatible-speech', 'speed', Infinity],
+    ['openai-compatible-speech', 'speed', NaN],
+    ['openai-compatible-speech', 'speed', 4.1],
+    ['runway', 'duration', 1],
+    ['runway', 'duration', 2.5],
+    ['zhipu-video', 'fps', '30'],
+    ['zhipu-video', 'fps', 50],
+    ['zhipu-video', 'withAudio', 'false']
+  ];
+  for (const [providerId, key, value] of invalid) {
+    const options = { [key]: value };
+    assert.throws(() => mediaOptions(options, MEDIA_PRESETS[providerId].options), /Invalid value for/);
+    const attempt = mockedProvider(providerId, [], { model: providerId === 'zhipu-video' ? 'cogvideox-3' : 'model',
+      baseUrl: 'https://service.test/v1', options });
+    await assert.rejects(attempt.result, /Invalid media option/);
+    assert.equal(attempt.calls.length, 0);
+  }
+
+  const spec = MEDIA_PRESETS['openai-compatible-speech'].options;
+  const options = { voice: 'v'.repeat(spec.voice.maxLength), instructions: 'i'.repeat(4096), speed: 0.25 };
+  assert.deepEqual(mediaOptions(options, spec), options);
+  const sent = mockedProvider('openai-compatible-speech', [audio()], { model: 'tts', baseUrl: 'https://service.test/v1', options });
+  await sent.result;
+  for (const [key, value] of Object.entries(options)) assert.equal(sent.calls[0].body[key], value);
+
+  const sfx = MEDIA_PRESETS['elevenlabs-sound-effects'].options;
+  assert.deepEqual(mediaOptions({ loop: false, promptInfluence: 0, duration: null }, sfx, true),
+    { loop: false, promptInfluence: 0, duration: null });
+  assert.throws(() => mediaOptions({ loop: null }, sfx), /Invalid value/);
+});
+
+test('every declared scalar default survives media option validation', () => {
+  for (const preset of Object.values(MEDIA_PRESETS)) {
+    const specs = [preset.options, ...Object.values(preset.audioTypes || {}).map(({ options }) => options),
+      ...Object.values(preset.modelOptionOverrides || {})];
+    for (const options of specs) {
+      for (const [key, spec] of Object.entries(options)) {
+        if (spec?.default === undefined) continue;
+        const values = { [key]: spec.default };
+        assert.deepEqual(mediaOptions(values, options), values, preset.id + '.' + key);
+      }
+    }
+  }
+});
+
+test('every preset model keeps its defaults and capabilities for a namespaced or versioned ID', () => {
+  for (const preset of Object.values(MEDIA_PRESETS)) {
+    for (const model of preset.catalogModels) {
+      const alias = 'my-gateway/proxy-' + model.toUpperCase() + '@20261128';
+      const label = preset.id + '/' + model;
+      const type = mediaAudioType(preset, model);
+      assert.equal(mediaModelIdOf(preset, alias), model, label);
+      assert.equal(mediaAudioType(preset, alias), type, label);
+      const spec = mediaOptionSpec(preset, model, type);
+      assert.deepEqual(mediaOptionSpec(preset, alias, type), spec, label);
+      if (preset.kind === 'video') {
+        const modes = videoImageModes(preset.id, model);
+        assert.deepEqual(videoImageModes(preset.id, alias), modes, label);
+        assert.deepEqual(preset.imageModes[model] || {}, modes, label + ' settings manifest');
+      }
+      const defaults = Object.fromEntries(Object.entries(spec).filter(([, field]) => field.default !== undefined)
+        .map(([key, field]) => [key, field.default]));
+      assert.deepEqual(mediaOptions(defaults, spec), defaults, label);
+    }
+  }
+  assert.equal(mediaModelIdOf(MEDIA_PRESETS.runway, 'gateway/gen4.50'), undefined);
+  assert.equal(mediaModelIdOf(MEDIA_PRESETS['minimax-video'], 'gateway/MiniMax-H3-Max@20261128'), undefined);
+  assert.equal(mediaModelIdOf(MEDIA_PRESETS['runway-seedance'], 'gateway/seedance2.5.flash-latest'), 'seedance2_5_flash');
+  assert.equal(mediaModelIdOf(MEDIA_PRESETS['zhipu-video'], 'gateway/cogvideox-3+cogvideox-2'), undefined);
+});
+
+test('ComfyUI audio and video discover installed checkpoint and diffusion models', async () => {
+  const objectInfo = {
+    CheckpointLoaderSimple: { input: { required: { ckpt_name: [['custom/stable-audio.safetensors']] } } },
+    UNETLoader: { input: { optional: { unet_name: [['custom/stable-audio.safetensors', 'wan-video.safetensors']] } } }
+  };
+  for (const kind of ['audio', 'video']) {
+    const paths = [];
+    const result = await listMediaModels({
+      protocol: 'comfyui-' + kind, baseUrl: 'http://127.0.0.1:8188/comfy', signal: AbortSignal.timeout(1000),
+      fetch: async (url, init) => {
+        assert.equal(init.method, 'GET');
+        const path = new URL(url).pathname;
+        paths.push(path);
+        const node = path.split('/').at(-1);
+        if (kind === 'video' && node !== 'object_info') return new Response(null, { status: 404 });
+        return Response.json(node === 'object_info' ? objectInfo : { [node]: objectInfo[node] });
+      }
+    });
+    const models = ['custom/stable-audio.safetensors', 'wan-video.safetensors'];
+    assert.deepEqual(result.models, models);
+    assert.deepEqual(result.allModels, models);
+    assert.equal(result.filteredCount, 0);
+    assert.deepEqual(paths, [
+      '/comfy/object_info/CheckpointLoaderSimple', '/comfy/object_info/UNETLoader',
+      ...(kind === 'video' ? ['/comfy/object_info'] : [])
+    ]);
+  }
+});
+
+test('a discovered namespaced audio model keeps the preset label and route', async () => {
+  const id = 'seller/seed-audio-1.0@latest';
+  assert.equal(mediaAudioType(MEDIA_PRESETS['doubao-tts-v3'], id), 'sound-effects');
+  const models = await listMediaModels({
+    protocol: 'seedance-ark', baseUrl: 'https://gateway.test/v3', apiKey: 'test-key', signal: AbortSignal.timeout(1000),
+    fetch: async () => Response.json({ data: [{ id: 'seller/doubao-seedance-2-5-260628@latest' }, { id: 'seller/chat-only' }] })
+  });
+  assert.deepEqual(models.models, ['seller/doubao-seedance-2-5-260628@latest']);
+  assert.equal(models.names[models.models[0]], MEDIA_PRESETS['seedance-ark'].catalogNames['doubao-seedance-2-5-260628']);
+  const alias = 'proxy/GEN4.5@20261128';
+  await assert.rejects(mockedProvider('runway', [], { model: alias, prompt: 'x'.repeat(1001) }).result, /up to 1000 characters/);
+});
+
+test('mapped enum defaults apply to provider payloads and deleted values fail before a request', async () => {
+  const model = 'proxy/GEN4.5@20261128';
+  const optionMappings = { ratio: [{ value: '1280:720', hidden: true }] };
+  const request = mockedProvider('runway', [Response.json({ id: 'job' }),
+    Response.json({ status: 'SUCCEEDED', output: ['https://assets.example/clip.mp4'] }), video()], { model, optionMappings });
+  assert.equal((await request.result).extension, 'mp4');
+  assert.equal(request.calls[0].body.model, model);
+  assert.equal(request.calls[0].body.ratio, '720:1280');
+  const invalid = mockedProvider('runway', [], { model, optionMappings, options: { ratio: '1280:720' } });
+  await assert.rejects(invalid.result, /Invalid media option: ratio/);
+  assert.equal(invalid.calls.length, 0);
+});
+
 test('invalid inputs and oversized or credential-bearing responses fail before output', async () => {
   const invalid = mockedProvider('runway', [], { options: { duration: 7.5 } });
   await assert.rejects(invalid.result, /Invalid media option: duration/);
@@ -223,4 +514,79 @@ test('invalid inputs and oversized or credential-bearing responses fail before o
 
   const failure = new Response('The key test-secret is invalid.', { status: 401 });
   await assert.rejects(mockedProvider('elevenlabs', [failure]).result, { message: 'Media provider failed (HTTP 401)' });
+});
+
+test('binary generation can stream a bounded response', async () => {
+  const run = mockedProvider('elevenlabs', [audio()], { streamOutput: true });
+  const asset = await run.result;
+  assert.equal(asset.bytes, undefined);
+  assert.equal(asset.contentType, 'audio/mpeg');
+  assert.equal(await new Response(asset.stream).text(), 'audio bytes');
+
+  let sent = 0;
+  let cancelled = false;
+  const chunk = new Uint8Array(1024 * 1024);
+  const upstream = new ReadableStream({
+    pull(controller) {
+      sent++;
+      controller.enqueue(chunk);
+    },
+    cancel() { cancelled = true; }
+  });
+  const oversized = await mockedProvider('elevenlabs', [new Response(upstream)], { streamOutput: true }).result;
+  await assert.rejects(async () => { for await (const _chunk of oversized.stream) { /* discard */ } }, /exceeds 32 MiB/);
+  assert.ok(sent <= 34);
+  assert.equal(cancelled, true);
+});
+
+test('iFlytek stops collecting at the audio limit and rejects incomplete synthesis', async () => {
+  const audio = 'YQ==';
+  const largeAudio = Buffer.alloc(1024 * 1024).toString('base64');
+  function run(frames, count) {
+    let received = 0;
+    class MockSocket extends EventTarget {
+      closed = false;
+      constructor() {
+        super();
+        queueMicrotask(() => this.dispatchEvent(new Event('open')));
+      }
+      send() {
+        for (let index = 0; index < count && !this.closed; index++) {
+          received++;
+          this.dispatchEvent(new MessageEvent('message', { data: frames(index) }));
+        }
+        this.close();
+      }
+      close() {
+        if (this.closed) return;
+        this.closed = true;
+        this.dispatchEvent(new Event('close'));
+      }
+    }
+    return { ...mockedProvider('iflytek-tts', [], { credentials: { appId: 'app', apiSecret: 'secret' }, webSocket: MockSocket }),
+      received: () => received };
+  }
+  const oversized = run(() => JSON.stringify({ data: { audio: largeAudio, status: 1 } }), 35);
+  await assert.rejects(oversized.result, /exceeds 32 MiB/);
+  assert.equal(oversized.received(), 33);
+  await assert.rejects(run(() => JSON.stringify({ data: { audio, status: 1 } }), 1).result, /before synthesis completed/);
+  await assert.rejects(run(() => JSON.stringify({ data: { audio: '!', status: 2 } }), 1).result, /invalid audio data/);
+  const done = run((index) => JSON.stringify({ data: { audio, status: index + 1 } }), 2);
+  assert.equal((await done.result).bytes.toString(), 'aa');
+});
+
+test('custom video budgets the merged JSON before encoding repeated image substitutions', async () => {
+  const buffer = Buffer.alloc(1024 * 1024);
+  buffer.toString = () => { throw new Error('image encoded before size check'); };
+  const images = [{ buffer, contentType: 'image/png' }];
+  const request = { path: '/generate', responseType: 'binary', format: 'mp4' };
+  for (const options of [
+    { imageInput: 'base64', request: { ...request, body: JSON.stringify({ image: 'ref={{image}};'.repeat(50) }) } },
+    { imageInput: 'json', request: { ...request, body: '{}' },
+      imageInputJson: JSON.stringify({ images: Array(50).fill('{{images_data_url}}') }) }
+  ]) {
+    const run = mockedProvider('custom-video', [], { baseUrl: 'https://custom.test', model: 'custom-video-model', images, ...options });
+    await assert.rejects(run.result, /request body exceeds 64 MiB/);
+    assert.equal(run.calls.length, 0);
+  }
 });

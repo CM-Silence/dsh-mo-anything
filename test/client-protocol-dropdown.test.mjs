@@ -416,12 +416,15 @@ test('识别协议：宿主报错时把错误当成提示显示', async () => {
   assert.equal(protocolSelect(tree).props.value, '', '失败不动当前选择');
 });
 
-test('配置里存着清单里已经没有的协议时原样列出，不静默改名', () => {
-  const client = createHarness();
-  client.setCatalog();
-  const select = protocolSelect(client.renderForm(formProps(providerFixture({ adapter: 'removed-protocol' }))));
-  assert.equal(select.props.value, 'removed-protocol');
-  assert.deepEqual(optionValues(select).slice(-3), ['removed-protocol', 'custom', MORE]);
+test('移除的协议仍然显示保存的值，包括旧的常用协议', () => {
+  const adapters = adapterManifest().filter((adapter) => adapter.id !== 'openai-chat');
+  for (const id of ['removed-protocol', 'openai-chat']) {
+    const client = createHarness({ adapters });
+    client.setCatalog();
+    const select = protocolSelect(client.renderForm(formProps(providerFixture({ adapter: id }))));
+    assert.equal(select.props.value, id);
+    assert.deepEqual(optionValues(select).slice(-3), [id, 'custom', MORE]);
+  }
 });
 
 test('自定义协议的三条地址示例是相对路径（与 baseUrl 拼，别让人两栏填重）', () => {

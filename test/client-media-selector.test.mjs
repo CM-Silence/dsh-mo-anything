@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { MEDIA_PRESETS } from '../lib/media-providers.js';
+import { withMediaModelContract } from '../scripts/build-client-contract.mjs';
 
 const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
 const image = {
@@ -38,7 +39,7 @@ const presets = {
   }
 };
 
-function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = video } = {}) {
+function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = video, codexSelector = false, catalogs = presets } = {}) {
   let definition;
   let current;
   const frames = new Map();
@@ -46,6 +47,7 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
   const registrations = [];
   const writes = [];
   const discoveries = [];
+  const workflows = [];
   let config = structuredClone({ audio: audioConfig, video: videoConfig });
   const React = {
     createElement(type, props, ...children) { return { type, props: props || {}, children }; },
@@ -81,17 +83,24 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
         writes.push(change);
         config = { ...config, [change.kind]: change.config };
       }
-      return Response.json({ config, presets });
+      return Response.json({ config, presets: catalogs });
+    }
+    if (url === '/api/mo-anything/workflow') {
+      const { workflow } = JSON.parse(options.body);
+      workflows.push(workflow);
+      return Response.json({ graph: JSON.parse(workflow) });
     }
     if (url === '/api/mo-anything/models') {
       discoveries.push(JSON.parse(options.body));
-      return Response.json({ models: ['local-voice', 'second-voice'], names: { 'local-voice': 'Local voice' } });
+      return Response.json({ models: ['local-voice'], allModels: ['local-voice', 'second-voice'],
+        filteredCount: 1, names: { 'local-voice': 'Local voice' } });
     }
     return Response.json({ config: imageConfig });
   }
   const listeners = new Map();
   const window = {
     __ModuleLoader__: { load(module) { definition = module; } },
+    ...(codexSelector && { __DSH_BOOT__: { entries: [{ id: 'dsh-codex-selector' }] } }),
     addEventListener(type, listener) {
       if (!listeners.has(type)) listeners.set(type, new Set());
       listeners.get(type).add(listener);
@@ -99,10 +108,14 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
     removeEventListener(type, listener) { listeners.get(type)?.delete(listener); },
     dispatchEvent(event) { for (const listener of listeners.get(event.type) || []) listener(event); }
   };
+  const documentListeners = new Map();
   const document = {
     querySelector() { return null; },
     querySelectorAll() { return []; },
-    addEventListener() {}, removeEventListener() {},
+    addEventListener(type, listener) { documentListeners.set(type, listener); },
+    removeEventListener(type, listener) {
+      if (documentListeners.get(type) === listener) documentListeners.delete(type);
+    },
     body: {}, styleSheets: [], adoptedStyleSheets: []
   };
   vm.runInNewContext(source, {
@@ -129,7 +142,8 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
       if (!frames.has(key)) frames.set(key, { state: [], effects: [] });
       current = frames.get(key);
       current.index = 0;
-      return expand(node.type(node.props), key);
+      const props = node.children.length ? { ...node.props, children: node.children } : node.props;
+      return expand(node.type(props), key);
     }
     return { ...node, children: expand(node.children, path) };
   }
@@ -140,7 +154,18 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
     return tree;
   }
   return {
-    registrations, writes, discoveries, client: client.__test,
+    registrations, writes, discoveries, workflows, client: client.__test,
+    clickOutside(target = document.body, point = {}) {
+      const path = [];
+      for (let node = target; node; node = node.parentElement) path.push(node);
+      if (!path.includes(document.body)) path.push(document.body);
+      documentListeners.get('pointerdown')?.({
+        target, button: 0, ...point, composedPath: () => [...path, document, window],
+        preventDefault() { assert.fail('The outside pointer must keep its default action'); },
+        stopPropagation() { assert.fail('The outside pointer must reach its target'); }
+      });
+    },
+    pressEscape() { window.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {} }); },
     seat: () => render('mo-image-model-seat', 'conversation.input.right'),
     settings: (kind) => render('mo-' + kind + '-models', 'settings.section')
   };
@@ -148,9 +173,15 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+test('the shipped client embeds the current media model contract', () => {
+  assert.equal(withMediaModelContract(source), source, 'Run node scripts/build-client-contract.mjs');
+});
+
 function list(node, match) {
   if (Array.isArray(node)) return node.flatMap((child) => list(child, match));
-  if (node && typeof node === 'object') return [...(match(node) ? [node] : []), ...list(node.children, match)];
+  if (node && typeof node === 'object' && node.props.inert === undefined) {
+    return [...(match(node) ? [node] : []), ...list(node.children, match)];
+  }
   return [];
 }
 
@@ -181,7 +212,8 @@ test('all three settings categories have a native slot and icon', () => {
 });
 
 test('the icon opens categories, then settings, then the searchable model list', async () => {
-  const { seat, writes } = loadClient();
+  const audioConfig = { ...audio, providers: [{ ...audio.providers[0], credentials: { appId: true, apiSecret: false } }] };
+  const { seat, writes } = loadClient({ audioConfig });
   let tree = seat();
   const iconButton = trigger(tree);
   assert.equal(iconButton.props['aria-label'], '多媒体模型');
@@ -198,38 +230,43 @@ test('the icon opens categories, then settings, then the searchable model list',
   assert.match(arrow(trigger(tree)).props.className, /_chevronOpen$/);
   assert.equal(list(tree, (node) => node.props.role === 'searchbox').length, 0);
   assert.deepEqual(list(tree, (node) => node.props.role === 'menuitem').map((node) => node.children.slice(0, 2).map(text)),
-    [['图像', 'Example image'], ['音频', 'audio-1'], ['视频', 'video-1']]);
+    [['图像', 'Example image'], ['音频', 'Audio 1'], ['视频', 'Video 1']]);
   button(tree, '视频').props.onClick();
   tree = seat();
   assert.equal(list(tree, (node) => node.props.role === 'searchbox' || node.props.role === 'menuitemradio').length, 0);
-  assert.ok(button(tree, '尺寸'));
-  assert.ok(button(tree, '时长（秒）'));
+  assert.ok(button(tree, '视频配置'));
+  assert.doesNotMatch(text(tree), /尺寸|时长/);
   button(tree, '模型').props.onClick();
   tree = seat();
-  assert.ok(button(tree, 'video-1').props['aria-checked']);
-  assert.doesNotMatch(text(tree), /audio-2/);
+  assert.ok(button(tree, 'Video 1').props['aria-checked']);
+  assert.doesNotMatch(text(tree), /Audio 2/);
   button(tree, '返回').props.onClick();
+  button(seat(), '视频配置').props.onClick();
+  assert.ok(button(seat(), '尺寸'));
   assert.ok(button(seat(), '时长（秒）'));
+  assert.equal(list(seat(), (node) => 'data-mo-media-setting' in node.props).length, 0);
+  button(seat(), '返回').props.onClick();
   button(seat(), '返回').props.onClick();
   button(seat(), '音频').props.onClick();
   tree = seat();
-  assert.ok(button(tree, '音色'));
-  assert.ok(button(tree, '语速'));
+  assert.ok(button(tree, '音频配置'));
   button(tree, '模型').props.onClick();
   tree = seat();
-  assert.equal(button(tree, 'audio-2').props['aria-checked'], false);
+  assert.equal(button(tree, 'Audio 2').props['aria-checked'], false);
   const search = list(tree, (node) => node.props.role === 'searchbox')[0];
   search.props.onChange({ target: { value: 'audio-2' } });
   tree = seat();
-  assert.doesNotMatch(text(tree), /audio-1/);
-  button(tree, 'audio-2').props.onClick();
+  assert.doesNotMatch(text(tree), /Audio 1/);
+  button(tree, 'Audio 2').props.onClick();
   await tick();
   assert.equal(writes.length, 1);
   assert.equal(writes[0].kind, 'audio');
   assert.deepEqual(writes[0].config.active, { providerId: 'audio1', model: 'audio-2' });
+  assert.equal(Object.hasOwn(writes[0].config.providers[0], 'credentials'), false);
+  assert.equal(Object.hasOwn(writes[0].config.providers[0], 'keyConfigured'), false);
   assert.equal(trigger(seat()).props['aria-expanded'], false);
   trigger(seat()).props.onClick();
-  assert.equal(text(button(seat(), '音频').children[1]), 'audio-2');
+  assert.equal(text(button(seat(), '音频').children[1]), 'Audio 2');
 });
 
 test('category summaries distinguish image Auto from empty or stale model selections', async () => {
@@ -246,49 +283,213 @@ test('category summaries distinguish image Auto from empty or stale model select
     ['自动', '未配置', '未配置']);
 });
 
-test('media option pages edit the selected model and reset to saved provider defaults', async () => {
+test('a media save sends explicit credential edits only for the edited provider', async () => {
+  const preset = MEDIA_PRESETS['tencent-tts'];
+  const audioConfig = {
+    ...audio,
+    providers: ['tts-one', 'tts-two'].map((id) => ({
+      id, name: id, presetId: preset.id, protocol: preset.id, baseUrl: preset.baseUrl, models: preset.models,
+      keyConfigured: true, credentials: { secretId: true }, options: {}
+    }))
+  };
+  const { settings, writes } = loadClient({ audioConfig });
+  settings('audio');
+  await tick();
+  button(settings('audio'), '编辑').props.onClick();
+
+  const field = list(settings('audio'), (node) => node.props['data-mo-image-credential'] === 'secretId')[0];
+  const input = list(field, (node) => node.type === 'input')[0];
+  input.props.onChange({ target: { value: 'updated-secret-id' } });
+  await list(settings('audio'), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+
+  const [edited, untouched] = writes[0].config.providers;
+  assert.deepEqual(edited.credentials, { secretId: 'updated-secret-id' });
+  assert.equal(Object.hasOwn(untouched, 'credentials'), false);
+});
+
+test('media options save on selection or input confirmation and can reset to provider defaults', async () => {
   const { seat, writes } = loadClient();
   seat();
   await tick();
   trigger(seat()).props.onClick();
   button(seat(), '视频').props.onClick();
+  button(seat(), '视频配置').props.onClick();
   button(seat(), '尺寸').props.onClick();
-  const optionForm = () => list(seat(), (node) => node.type === 'form' && 'data-mo-media-setting' in node.props)[0];
-  const selects = list(optionForm(), (node) => node.type === 'select');
-  assert.equal(selects.length, 2);
-  selects[0].props.onChange({ target: { value: '9:16' } });
-  selects[1].props.onChange({ target: { value: '1080P' } });
-  await optionForm().props.onSubmit({ preventDefault() {} });
+  const options = () => list(seat(), (node) => 'data-mo-media-setting' in node.props)[0];
+  const selects = () => list(options(), (node) => node.type === 'select');
+  const back = () => button(seat(), '返回').props.onClick();
+  assert.equal(selects().length, 2);
+  assert.deepEqual(selects().map((control) => control.props.value), ['16:9', '720P']);
+  assert.ok(selects().every((control) => !list(control, (node) => node.type === 'option' && node.props.value === '').length));
+  assert.ok(!list(options(), (node) => node.type === 'button' && node.props.type === 'submit').length);
+  await selects()[0].props.onChange({ target: { value: '9:16' } });
   assert.equal(writes[0].kind, 'video');
   assert.deepEqual(writes[0].config.providers[0].options, { duration: 8 });
-  assert.deepEqual(writes[0].config.providers[0].modelOptions['video-1'].options, { ratio: '9:16', resolution: '1080P' });
-  assert.deepEqual(writes[0].config.active, { providerId: 'video1', model: 'video-1' });
+  assert.deepEqual(writes[0].config.providers[0].modelOptions['video-1'].options, { ratio: '9:16' });
+  await selects()[1].props.onChange({ target: { value: '1080P' } });
+  const size = { ratio: '9:16', resolution: '1080P' };
+  assert.deepEqual(writes[1].config.providers[0].modelOptions['video-1'].options, size);
+  assert.deepEqual(writes[1].config.active, { providerId: 'video1', model: 'video-1' });
+  back();
   assert.match(text(button(seat(), '尺寸')), /9:16 · 1080P/);
 
   button(seat(), '时长（秒）').props.onClick();
-  const input = list(optionForm(), (node) => node.type === 'input')[0];
-  assert.equal(input.props.placeholder, '8');
+  const numberInput = () => list(options(), (node) => node.type === 'input' && node.props.type === 'number')[0];
+  const input = numberInput();
+  assert.equal(input.props.value, 8);
   assert.equal(input.props.step, 1);
-  input.props.onChange({ target: { value: '11', valueAsNumber: 11 } });
-  await optionForm().props.onSubmit({ preventDefault() {} });
+  const editNumber = (value) => numberInput().props.onChange({ target: { value } });
+  const confirmNumber = (value, valid = true) => numberInput().props.onBlur({
+    currentTarget: { value, valueAsNumber: Number(value), validity: { valid } }
+  });
+  editNumber('16');
+  await confirmNumber('16', false);
+  assert.equal(writes.length, 2);
+  editNumber('11');
+  await tick();
+  assert.equal(writes.length, 2);
+  await confirmNumber('11');
+  assert.deepEqual(writes[2].config.providers[0].modelOptions['video-1'].options, { ...size, duration: 11 });
+  back();
   assert.match(text(button(seat(), '时长（秒）')), /11/);
 
   button(seat(), '时长（秒）').props.onClick();
-  list(optionForm(), (node) => node.type === 'input')[0].props.onChange({ target: { value: '' } });
-  await optionForm().props.onSubmit({ preventDefault() {} });
-  assert.deepEqual(writes[2].config.providers[0].modelOptions['video-1'].options, { ratio: '9:16', resolution: '1080P' });
+  editNumber('');
+  await confirmNumber('');
+  assert.deepEqual(writes[3].config.providers[0].modelOptions['video-1'].options, size);
+  back();
   assert.match(text(button(seat(), '时长（秒）')), /8/);
 
-  button(seat(), '返回').props.onClick();
+  back();
+  back();
   button(seat(), '音频').props.onClick();
+  assert.doesNotMatch(text(seat()), /音色|语速/);
+  button(seat(), '音频配置').props.onClick();
+  assert.equal(options(), undefined);
+  assert.ok(button(seat(), '音色'));
   button(seat(), '语速').props.onClick();
-  const speed = list(optionForm(), (node) => node.type === 'input')[0];
-  assert.equal(speed.props.min, 0.5);
-  speed.props.onChange({ target: { value: '1.25', valueAsNumber: 1.25 } });
-  await optionForm().props.onSubmit({ preventDefault() {} });
-  assert.equal(writes[3].kind, 'audio');
-  assert.deepEqual(writes[3].config.providers[0].modelOptions['audio-1'].options, { speed: 1.25 });
+  assert.equal(options().props['aria-label'], '语速');
+  assert.doesNotMatch(text(options()), /音色/);
+  assert.equal(numberInput().props.min, 0.5);
+  editNumber('1.25');
+  await confirmNumber('1.25');
+  assert.equal(writes[4].kind, 'audio');
+  assert.deepEqual(writes[4].config.providers[0].modelOptions['audio-1'].options, { speed: 1.25 });
+  back();
+  assert.match(text(button(seat(), '语速')), /1.25/);
+
+  button(seat(), '音色').props.onClick();
+  const voiceAuto = list(options(), (node) => node.props['aria-label'] === '自动选择音色')[0];
+  await voiceAuto.props.onChange({ target: { checked: true } });
+  assert.deepEqual(writes[5].config.providers[0].modelOptions['audio-1'].options, { speed: 1.25, voice: null });
+  back();
+  assert.match(text(button(seat(), '音色')), /自动/);
+  back();
+  assert.ok(button(seat(), '音频配置'));
 });
+
+test('the picker delegates both video size fields together and saves other options independently', async () => {
+  const { seat, writes } = loadClient();
+  seat();
+  await tick();
+  trigger(seat()).props.onClick();
+  button(seat(), '视频').props.onClick();
+  button(seat(), '视频配置').props.onClick();
+  const options = () => list(seat(), (node) => 'data-mo-media-setting' in node.props)[0];
+  const back = () => button(seat(), '返回').props.onClick();
+  const control = (label) => list(options(), (node) => node.props['aria-label'] === label
+    && ['select', 'input'].includes(node.type))[0];
+  const setAuto = (label, checked) => control('自动选择' + label).props.onChange({ target: { checked } });
+  const setSizeAuto = (checked) => control('自动尺寸').props.onChange({ target: { checked } });
+
+  button(seat(), '尺寸').props.onClick();
+  assert.deepEqual(list(options(), (node) => node.props.type === 'checkbox').map((node) => node.props['aria-label']), ['自动尺寸']);
+  await control('宽高比').props.onChange({ target: { value: '9:16' } });
+  await control('分辨率').props.onChange({ target: { value: '1080P' } });
+  await setSizeAuto(true);
+  assert.deepEqual(writes[2].config.providers[0].modelOptions['video-1'].options, { ratio: null, resolution: null });
+  assert.equal(control('宽高比').props.disabled, true);
+  assert.equal(control('分辨率').props.disabled, true);
+  await setSizeAuto(false);
+  assert.equal(control('宽高比').props.disabled, false);
+  assert.equal(control('分辨率').props.disabled, false);
+  assert.equal(control('宽高比').props.value, '9:16');
+  assert.equal(control('分辨率').props.value, '1080P');
+  await setSizeAuto(true);
+  back();
+  assert.equal(text(button(seat(), '尺寸').children[1]), '自动');
+  button(seat(), '时长（秒）').props.onClick();
+  await setAuto('时长（秒）', true);
+  assert.equal(control('时长（秒）').props.disabled, true);
+  back();
+  assert.match(text(button(seat(), '时长（秒）')), /自动/);
+  back();
+  button(seat(), '提示词优化').props.onClick();
+  await button(seat(), '关').props.onClick();
+
+  const provider = writes.at(-1).config.providers[0];
+  assert.deepEqual(provider.options, { duration: 8 });
+  assert.deepEqual(provider.modelOptions['video-1'], {
+    options: { ratio: null, resolution: null, duration: null }, promptOptimization: false
+  });
+});
+
+test('saved mixed video size options show a mixed checkbox until the user chooses a shared setting', async () => {
+  const videoConfig = {
+    ...video,
+    providers: [{
+      ...video.providers[0],
+      modelOptions: { 'video-1': { options: { ratio: null, resolution: '1080P' } } }
+    }]
+  };
+  const { seat, writes } = loadClient({ videoConfig });
+  seat();
+  await tick();
+  trigger(seat()).props.onClick();
+  button(seat(), '视频').props.onClick();
+  button(seat(), '视频配置').props.onClick();
+  button(seat(), '尺寸').props.onClick();
+  const auto = list(seat(), (node) => node.props['aria-label'] === '自动尺寸')[0];
+  assert.equal(auto.props['aria-checked'], 'mixed');
+  const input = {};
+  auto.props.ref(input);
+  assert.equal(input.indeterminate, true);
+  assert.equal(writes.length, 0);
+
+  await auto.props.onChange({ target: { checked: true } });
+  assert.deepEqual(writes[0].config.providers[0].modelOptions['video-1'].options, { ratio: null, resolution: null });
+});
+
+test('a video protocol that uses size for resolution shares the same automatic setting', async () => {
+  const model = 'viduq1-text';
+  const videoConfig = {
+    providers: [{ id: 'vidu', name: 'Vidu', presetId: 'zhipu-video', models: [model], options: {} }],
+    active: { providerId: 'vidu', model }
+  };
+  const { seat, writes } = loadClient({ videoConfig });
+  seat();
+  await tick();
+  trigger(seat()).props.onClick();
+  button(seat(), '视频').props.onClick();
+  button(seat(), '视频配置').props.onClick();
+  assert.doesNotMatch(text(seat()), /分辨率/);
+  button(seat(), '尺寸').props.onClick();
+  assert.deepEqual(list(seat(), (node) => node.type === 'select').map((node) => node.props['aria-label']), ['分辨率', '宽高比']);
+  await list(seat(), (node) => node.props['aria-label'] === '自动尺寸')[0].props.onChange({ target: { checked: true } });
+  assert.deepEqual(writes[0].config.providers[0].modelOptions[model].options, { size: null, ratio: null });
+});
+
+function pickMediaProtocol(tree, value) {
+  const select = () => list(tree(), (node) => node.type === 'select' && 'data-mo-image-protocol' in node.props)[0];
+  const has = (id) => list(select(), (node) => node.type === 'option' && node.props.value === id).length > 0;
+  const pick = (id) => select().props.onChange({ target: { value: id }, currentTarget: { value: id } });
+  if (!has(value)) {
+    assert.ok(has('__more__'), 'missing More protocols entry for ' + value);
+    pick('__more__');
+  }
+  assert.ok(has(value), 'protocol available in the dropdown: ' + value);
+  pick(value);
+}
 
 test('audio provider setup loads its preset catalog and leaves a saved key out of edit payloads', async () => {
   const { settings, writes } = loadClient();
@@ -298,9 +499,10 @@ test('audio provider setup loads its preset catalog and leaves a saved key out o
   let tree = settings('audio');
   const form = list(tree, (element) => element.type === 'form')[0];
   assert.doesNotMatch(text(form), /API 协议|Movies preset/);
-  assert.equal(list(form, (element) => element.type === 'a')[0].props.href, 'https://audio.test/');
+  assert.equal(list(form, (element) => element.type === 'a' && element.props.href === 'https://audio.test/').length, 0);
   const secret = list(form, (element) => element.type === 'input' && element.props.type === 'password')[0];
   assert.equal(secret.props.value, '');
+  assert.doesNotMatch(text(form), /清除已保存的 API 密钥/);
   form.props.onSubmit({ preventDefault() {} });
   await tick();
   assert.equal(writes.length, 1);
@@ -312,6 +514,8 @@ test('audio provider setup loads its preset catalog and leaves a saved key out o
   select.props.onChange({ target: { value: 'speech' } });
   const draft = settings('audio');
   assert.doesNotMatch(text(draft), /API 协议/);
+  const website = list(draft, (element) => element.type === 'a' && element.props.href === 'https://audio.test/')[0];
+  assert.equal(text(website), '获取 API Key');
   const modelId = list(draft, (element) => element.props['aria-label'] === '模型 ID 1')[0];
   assert.equal(modelId.props.value, 'narrator-1');
 });
@@ -329,7 +533,7 @@ test('video setup exposes the local workflow and custom API editors through the 
   assert.equal(controls('select')[0].props.value, 'comfyui-video');
   assert.doesNotMatch(text(form()), /API 协议/);
   assert.equal(controls('input').find((node) => node.props.type === 'url').props.value, 'http://127.0.0.1:8188');
-  const workflow = '{"1":{"class_type":"Text","inputs":{"text":"{{prompt}}"}}}';
+  const workflow = '{"1":{"class_type":"Text","inputs":{"text":"{{prompt}}","volume":0.75,"checkpoint":"{{model}}","width":1280,"quality":"draft"}}}';
   button(form(), '添加模型').props.onClick();
   change(labeled('模型 ID 1'), 'local-video');
   change(labeled('显示名称 1'), 'Local video');
@@ -337,24 +541,62 @@ test('video setup exposes the local workflow and custom API editors through the 
   assert.match(text(form()), /\{\{prompt\}\}/);
   assert.equal(list(form(), (node) => 'data-mo-image-input-settings' in node.props).length, 1);
   change(controls('textarea')[0], workflow);
+  const inputSection = () => list(form(), (node) => 'data-mo-image-input-settings' in node.props)[0];
+  await button(inputSection(), '解析工作流').props.onClick();
+  const workflowTable = list(form(), (node) => node.props['data-param-table'] === 'common')[0];
+  assert.deepEqual(list(workflowTable, (node) => node.type === 'input').map((node) => node.props.value),
+    ['text', '{{prompt}}', '提示词', 'volume', '0.75', '1 · Text']);
+  const workflowModel = list(inputSection(), (node) => node.props['data-param-box'] === 'model')[0];
+  const workflowBinding = list(workflowModel, (node) => node.type === 'input' && 'data-media-model-binding' in node.props)[0];
+  assert.match(workflowBinding.props.value, /checkpoint/);
+  assert.equal(workflowBinding.props.readOnly, true);
+  const workflowGroup = (group) => list(inputSection(), (node) => node.props['data-param-box'] === group)[0];
+  const fieldIn = (group, role) => list(workflowGroup(group), (node) => node.props['data-param-field'] === role)[0];
+  assert.equal(fieldIn('size', 'name').props.value, 'width');
+  assert.equal(fieldIn('quality', 'name').props.value, 'quality');
+  change(fieldIn('size', 'default'), '1920');
+  const workflowField = (label) => list(list(inputSection(), (node) =>
+    node.props['data-param-table'] === 'common')[0], (node) => node.props['aria-label'] === label)[0];
+  assert.equal(workflowField('暴露 1').props['aria-pressed'], 'true');
+  assert.equal(workflowField('暴露 1').props.disabled, true);
+  assert.equal(workflowField('删除参数 1'), undefined);
+  change(workflowField('默认值 2'), '0.5');
+  workflowField('暴露 2').props.onClick();
+  assert.equal(workflowField('暴露 2').props['aria-pressed'], 'true');
+  workflowField('锁定该键 2').props.onClick();
+  assert.equal(workflowField('锁定该键 2').props['aria-pressed'], 'true');
+  assert.equal(labeled('返回格式').props.disabled, true);
+  assert.equal(labeled('返回格式').props.value, '');
+  const outputLock = list(form(), (node) => node.props['data-lock-key'] === 'operations')[0];
+  outputLock.props.onClick();
+  assert.equal(labeled('返回格式').props.disabled, false);
+  change(labeled('返回格式'), 'url');
+  change(labeled('JSON 响应字段路径'), 'outputs.2.video.0.url');
   await form().props.onSubmit({ preventDefault() {} });
   const local = writes[0].config.providers.at(-1);
   assert.equal(local.protocol, 'comfyui-video');
   assert.equal(local.presetId, 'comfyui-video');
-  assert.equal(local.modelOptions['local-video'].workflow, workflow);
+  assert.deepEqual(JSON.parse(local.modelOptions['local-video'].workflow),
+    { 1: { class_type: 'Text', inputs: { text: '{{prompt}}', volume: 0.5, checkpoint: '{{model}}', width: 1920, quality: 'draft' } } });
+  assert.deepEqual(local.modelOptions['local-video'].output, { responseType: 'url', responsePath: 'outputs.2.video.0.url' });
+  assert.deepEqual(local.modelOptions['local-video'].exposedParams, ['1.volume']);
+  assert.deepEqual(local.modelOptions['local-video'].lockedParams, ['1.volume']);
+  assert.equal(Object.hasOwn(local.modelOptions['local-video'], 'workflowParams'), false);
   assert.equal(local.names['local-video'], 'Local video');
 
   button(settings('video'), '添加模型提供商').props.onClick();
   button(settings('video'), '自定义模型 API').props.onClick();
   change(controls('input').find((node) => node.props.type === 'url'), 'https://custom.test/v1');
-  change(labeled('API 协议'), 'runway');
-  const protocolField = list(form(), (node) => 'data-mo-image-protocol' in node.props)[0];
+  pickMediaProtocol(form, 'runway');
+  const protocolField = list(form(), (node) => 'data-mo-protocol-field' in node.props)[0];
   assert.equal(list(protocolField, (node) => node.type === 'a').length, 0);
   const routeHelp = list(protocolField, (node) => 'data-route-help' in node.props)[0];
   assert.match(routeHelp.props['aria-description'], /\/text_to_video/);
-  assert.doesNotMatch(routeHelp.props['aria-description'], /https?:\/\//);
+  assert.match(routeHelp.props['aria-description'], /请求地址/);
+  assert.doesNotMatch(routeHelp.props['aria-description'], /文生图|图生图/);
+  assert.equal(controls('input').some((node) => /^route-/.test(node.props.name || '')), false);
 
-  change(labeled('API 协议'), 'custom-video');
+  pickMediaProtocol(form, 'custom-video');
   change(controls('input').find((node) => node.props.placeholder === '/generate'), '/clips');
   const isResponseType = (node) => node.type === 'select' && list(node, (option) =>
     option.type === 'option' && option.props.value === 'base64').length > 0;
@@ -380,14 +622,200 @@ test('video setup exposes the local workflow and custom API editors through the 
   change(labeled('模型 ID 1'), 'custom-clip');
   labeled('模型选项 1').props.onClick({ currentTarget: { focus() {} } });
   assert.equal(list(form(), (node) => node.props['data-mo-image-output-settings'] === 'custom-clip').length, 1);
+  const panel = () => list(form(), (node) => 'data-mo-image-input-settings' in node.props)[0];
+  const reference = list(panel(), (node) => node.props['data-param-box'] === 'image')[0];
+  assert.equal(reference.type, 'div');
+  assert.equal(labeled('参考图输入').props.value, 'none');
+  change(labeled('参考图输入'), 'data-url');
+  const inherited = list(panel(), (node) => node.props['data-param-field'] === 'default')[0];
+  assert.equal(inherited.props.disabled, true);
+  await button(form(), '一键配置所有模型').props.onClick();
+  assert.match(text(form()), /已填充 1 个模型的输入设置/);
+  await button(panel().children[0], '一键配置').props.onClick();
+  assert.match(text(panel()), /已保留当前输入设置/);
+  const table = () => list(panel(), (node) => node.props['data-param-table'] === 'common')[0];
+  const rowField = (label) => list(table(), (node) => node.props['aria-label'] === label)[0];
+  const modelBox = () => list(panel(), (node) => node.props['data-param-box'] === 'model')[0];
+  const modelBinding = () => list(modelBox(), (node) => node.type === 'input' && 'data-media-model-binding' in node.props)[0];
+  assert.deepEqual(list(table(), (node) => node.type === 'input').map((node) => node.props.value),
+    ['prompt', '{{prompt}}', '提示词']);
+  assert.equal(modelBinding().props.value, 'model');
+  assert.equal(modelBinding().props.disabled, false);
+  change(modelBinding(), 'model_id');
+  assert.doesNotMatch(text(panel()), /自动尺寸|时长|分辨率/);
+  assert.equal(rowField('暴露 1').props['aria-pressed'], 'true');
+  assert.equal(rowField('暴露 1').props.disabled, true);
+  assert.equal(rowField('删除参数 1'), undefined);
+  assert.equal(rowField('默认值 1').props.disabled, true);
+  assert.equal(rowField('参数名 1').props.disabled, false);
+  button(panel(), '添加参数').props.onClick();
+  const rows = () => list(table(), (node) => node.props['data-param-grid'] === 'params:row');
+  rowField('删除参数 2').props.onClick();
+  assert.equal(rows().length, 2);
+  rowField('确认删除？ 2').props.onClick();
+  assert.equal(rows().length, 1);
+  button(panel(), '添加参数').props.onClick();
+  change(rowField('参数名 2'), 'prompt');
+  await form().props.onSubmit({ preventDefault() {} });
+  assert.equal(writes.length, 1);
+  assert.match(text(form()), /参数名是否重复或为空/);
+  change(rowField('参数名 2'), 'frame');
+  change(rowField('类型 2'), 'json');
+  change(rowField('默认值 2'), '{"image": "{{image}}", "duration": 5, "loop": false}');
+  await button(panel().children[0], '一键配置').props.onClick();
+  assert.match(text(panel()), /已保留当前输入设置/);
+  button(panel(), 'JSON 请求体').props.onClick();
+  const rawBody = list(panel(), (node) => node.props['aria-label'] === 'JSON 请求体')[0];
+  const payload = JSON.parse(rawBody.props.value);
+  assert.equal(payload.frame.image, '{{image}}');
+  change(rawBody, JSON.stringify({ ...payload, width: 1280, quality: 'production', image: '{{image}}' }));
+  button(panel(), '常规').props.onClick();
+  assert.deepEqual(JSON.parse(rowField('默认值 2').props.value), { image: '{{image}}', duration: 5, loop: false });
+  const fieldsFor = (name) => list(panel(), (node) => node.props['data-param-box'] === name)[0];
+  assert.equal(list(fieldsFor('size'), (node) => node.props['data-param-field'] === 'name')[0].props.value, 'width');
+  assert.equal(list(fieldsFor('quality'), (node) => node.props['data-param-field'] === 'name')[0].props.value, 'quality');
+  const imageBinding = list(fieldsFor('image'), (node) => 'data-media-reference-binding' in node.props)[0];
+  assert.equal(imageBinding.props.value, 'image');
+  change(imageBinding, 'source_image');
+  assert.equal(rowField('暴露 2').props.disabled, true);
+  button(panel(), '添加参数').props.onClick();
+  change(rowField('参数名 3'), 'n');
+  change(rowField('类型 3'), 'number');
+  change(rowField('默认值 3'), '1');
+  rowField('暴露 3').props.onClick();
+  rowField('锁定该键 3').props.onClick();
+  change(rowField('参数名 3'), 'batch');
+  assert.equal(rowField('锁定该键 3').props['aria-pressed'], 'true');
+  assert.equal(rowField('暴露 3').props['aria-pressed'], 'true');
   await form().props.onSubmit({ preventDefault() {} });
   const custom = writes[1].config.providers.at(-1);
   assert.equal(custom.presetId, '');
   assert.equal(custom.protocol, 'custom-video');
   assert.equal(custom.request.path, '/clips');
   assert.equal(custom.request.responseType, 'binary');
-  assert.equal(custom.request.format, 'mp4');
+  assert.equal(Object.hasOwn(custom.request, 'format'), false);
   assert.deepEqual(custom.models, ['custom-clip']);
+  assert.equal(custom.modelOptions['custom-clip'].imageInput, 'data-url');
+  assert.deepEqual(Object.keys(custom.modelOptions['custom-clip'].request).sort(), ['body', 'path']);
+  assert.deepEqual(JSON.parse(custom.modelOptions['custom-clip'].request.body),
+    { model_id: '{{model}}', prompt: '{{prompt}}', frame: { image: '{{image}}', duration: 5, loop: false },
+      width: 1280, quality: 'production', source_image: '{{image}}', batch: 1 });
+  assert.deepEqual(custom.modelOptions['custom-clip'].exposedParams, ['batch']);
+  assert.deepEqual(custom.modelOptions['custom-clip'].lockedParams, ['batch']);
+});
+
+test('custom audio and video use one return format selector and keep parameters in model options', async () => {
+  const body = '{"model":"{{model}}","prompt":"{{prompt}}","batch":2}';
+  for (const kind of ['audio', 'video']) {
+    const protocol = 'custom-' + kind;
+    const provider = {
+      id: protocol, name: protocol, protocol, baseUrl: 'https://custom.test/v1', models: ['sample'],
+      request: { path: '/generate', body, responseType: 'binary' }
+    };
+    const config = { providers: [provider], active: { providerId: provider.id, model: 'sample' } };
+    const { settings, writes } = loadClient({ [kind + 'Config']: config });
+    const view = () => settings(kind);
+    view();
+    await tick();
+    button(view(), '编辑').props.onClick();
+    const form = () => list(view(), (node) => node.type === 'form')[0];
+    const labeled = (tree, label) => list(tree, (node) => node.props['aria-label'] === label)[0];
+    const change = (node, value) => node.props.onChange({ target: { value } });
+    const returnFormat = (tree) => labeled(tree, '返回格式');
+    const outputPath = (tree) => labeled(tree, 'JSON 响应字段路径');
+    const common = (tree) => list(tree, (node) => node.props['data-param-table'] === 'common');
+    assert.equal(common(form()).length, 0);
+    assert.equal(labeled(form(), '输出文件格式'), undefined);
+    assert.equal(returnFormat(form()).props.value, 'binary');
+    assert.equal(text(returnFormat(form()).children[0][0]), '未选择');
+    change(returnFormat(form()), 'base64');
+    assert.equal(outputPath(form()).props.placeholder, 'data.0.b64_json');
+    change(returnFormat(form()), 'binary');
+    assert.equal(outputPath(form()), undefined);
+
+    labeled(form(), '模型选项 1').props.onClick({ currentTarget: { focus() {} } });
+    const input = list(form(), (node) => 'data-mo-image-input-settings' in node.props)[0];
+    assert.equal(common(form()).length, 1);
+    assert.equal(labeled(common(input)[0], '参数名 1').props.value, 'prompt');
+    assert.equal(labeled(common(input)[0], '默认值 2').props.value, '2');
+    const output = () => list(form(), (node) => node.props['data-mo-image-output-settings'] === 'sample')[0];
+    const mode = () => labeled(output(), '输出设置');
+    assert.deepEqual(list(mode(), (node) => node.type === 'option').map(text), ['继承提供商设置', '自定义']);
+    assert.equal(returnFormat(output()), undefined);
+    change(mode(), 'override');
+    assert.equal(returnFormat(output()).props.value, 'binary');
+    change(mode(), 'inherit');
+    assert.equal(returnFormat(output()), undefined);
+    change(mode(), 'override');
+    change(returnFormat(output()), 'url');
+    assert.equal(outputPath(output()).props.placeholder, 'data.0.url');
+    change(outputPath(output()), 'result.url');
+    await form().props.onSubmit({ preventDefault() {} });
+    assert.equal(writes.length, 1, text(form()));
+    const saved = writes[0].config.providers[0];
+    assert.deepEqual(saved.request, provider.request);
+    assert.deepEqual(saved.modelOptions.sample.output, { responseType: 'url', responsePath: 'result.url' });
+  }
+});
+
+test('custom API forms show the live protocol routes and keep model output inherited by default', async () => {
+  for (const [kind, protocol, generate, models] of [
+    ['audio', 'openai-compatible-speech', '/audio/speech', '/models'],
+    ['video', 'runway', '/text_to_video', '']
+  ]) {
+    const { settings, writes } = loadClient();
+    const view = () => settings(kind);
+    view();
+    await tick();
+    button(view(), '添加模型提供商').props.onClick();
+    button(view(), '自定义模型 API').props.onClick();
+    const field = (label) => list(view(), (node) => node.props['aria-label'] === label)[0];
+    const format = () => field('返回格式');
+    const options = () => list(format(), (node) => node.type === 'option').map(text);
+    const routeHelp = () => {
+      const label = list(view(), (node) => 'data-mo-image-protocol-label-row' in node.props)[0];
+      const help = list(label, (node) => 'data-route-help' in node.props)[0];
+      assert.equal(help.props['aria-label'], '协议地址说明');
+      return help.props['aria-description'];
+    };
+    const change = (node, value) => node.props.onChange({ target: { value } });
+    assert.equal(options()[0], '未选择');
+    assert.equal(format().props.disabled, true);
+    assert.equal(routeHelp(), '请求地址：未选择\n获取模型列表：未选择');
+
+    const base = 'https://gateway.test/v1';
+    change(list(view(), (node) => node.props.type === 'url')[0], base + '/');
+    pickMediaProtocol(view, 'custom-' + kind);
+    const routeInput = (name) => list(view(), (node) => node.props.name === 'route-' + name)[0];
+    change(routeInput('generate'), '/custom-generate');
+    change(routeInput('models'), '/custom-models?kind=' + kind);
+    assert.equal(routeHelp(), '请求地址：' + base + '/custom-generate\n获取模型列表：' + base + '/custom-models?kind=' + kind);
+
+    pickMediaProtocol(view, protocol);
+    assert.equal(routeHelp(), '请求地址：' + base + generate + '\n获取模型列表：' + (models ? base + models : '不支持'));
+    assert.equal(options()[0], '跟随协议');
+    assert.equal(format().props.value, '');
+    assert.equal(format().props.disabled, false);
+    assert.equal(list(format(), (node) => node.props.value === 'binary').length, kind === 'audio' ? 1 : 0);
+    button(view(), '添加模型').props.onClick();
+    change(field('模型 ID 1'), 'gateway-model');
+    field('模型选项 1').props.onClick({ currentTarget: { focus() {} } });
+    const output = () => list(view(), (node) => node.props['data-mo-image-output-settings'] === 'gateway-model')[0];
+    const modelFormat = () => list(output(), (node) => node.props['aria-label'] === '返回格式')[0];
+    assert.equal(modelFormat().props.value, '');
+    assert.equal(text(list(modelFormat(), (node) => node.type === 'option')[0]), '继承提供商设置');
+    change(modelFormat(), 'base64');
+    change(modelFormat(), '');
+    assert.equal(list(output(), (node) => node.props['aria-label'] === 'JSON 响应字段路径').length, 0);
+
+    change(format(), 'url');
+    change(field('JSON 响应字段路径'), 'result.url');
+    assert.equal(modelFormat().props.value, '');
+    await list(view(), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+    const saved = writes[0].config.providers.at(-1);
+    assert.deepEqual(saved.output, { responseType: 'url', responsePath: 'result.url' });
+    assert.equal(saved.modelOptions['gateway-model'].output, null);
+  }
 });
 
 test('Wan 3.0 opens advanced settings for the workspace address and saves it from there', async () => {
@@ -415,21 +843,178 @@ test('Wan 3.0 opens advanced settings for the workspace address and saves it fro
   assert.equal(writes[0].config.providers.at(-1).baseUrl, baseUrl);
 });
 
-test('media input settings use both host select classes for ratio and format', async () => {
-  const { settings } = loadClient();
+test('a workspace audio preset accepts a Workspace ID and supplies its generated catalog URL', async () => {
+  const { settings, discoveries, writes } = loadClient();
+  settings('audio');
+  await tick();
+  button(settings('audio'), '添加模型提供商').props.onClick();
+  const tree = () => settings('audio');
+  const find = (predicate) => list(tree(), predicate)[0];
+  const label = (name) => find((node) => node.props['aria-label'] === name);
+  const change = (node, value) => node.props.onChange({ target: { value } });
+  change(label('提供商'), 'bailian-music');
+  const address = () => find((node) => node.props.type === 'url');
+  assert.equal(address().props.value, '');
+  assert.ok(label('Workspace ID'));
+  await find((node) => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  assert.equal(writes.length, 0);
+  assert.match(text(tree()), /请填写有效的 Workspace ID/);
+  change(label('Workspace ID'), 'llm-workspace-123');
+  const expected = 'https://llm-workspace-123.cn-beijing.maas.aliyuncs.com/api/v1';
+  assert.equal(address().props.value, expected);
+  await button(tree(), '获取可用模型').props.onClick();
+  assert.equal(discoveries[0].provider.baseUrl, expected);
+  button(find((node) => node.props.role === 'dialog'), '取消').props.onClick();
+  await find((node) => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  const saved = writes[0].config.providers.at(-1);
+  assert.equal(saved.baseUrl, expected);
+  assert.equal(Object.hasOwn(saved, 'workspaceId'), false);
+  const providerRow = find((node) => /_rowCard$/.test(node.props.className || '') && /工作空间音频/.test(text(node)));
+  button(providerRow, '编辑').props.onClick();
+  assert.equal(label('Workspace ID').props.value, 'llm-workspace-123');
+  const manual = 'https://llm-other.cn-beijing.maas.aliyuncs.com/api/v1';
+  change(address(), manual);
+  assert.equal(label('Workspace ID').props.value, 'llm-other');
+});
+
+test('preset models share the input/output sections and apply defaults without overriding configured values', async () => {
+  const { settings, writes } = loadClient();
   settings('video');
   await tick();
-  for (const [kind, value, label] of [['audio', 'elevenlabs', '格式'], ['video', 'movies', '宽高比']]) {
+  for (const [kind, value] of [['audio', 'elevenlabs'], ['video', 'movies']]) {
     button(settings(kind), '添加模型提供商').props.onClick();
     const find = (predicate) => list(settings(kind), predicate)[0];
-    const presetSelect = find((node) => node.type === 'select');
-    presetSelect.props.onChange({ target: { value } });
-    find((node) => node.props['aria-label'] === '模型选项 1').props.onClick({ currentTarget: { focus() {} } });
-    const panel = find((node) => 'data-mo-image-input-settings' in node.props);
-    const parameter = list(panel, (node) => node.type === 'label' && text(node).includes(label))[0];
-    const select = list(parameter, (node) => node.type === 'select')[0];
-    assert.equal(select.props.className, presetSelect.props.className);
-    assert.match(select.props.className, /_input \S+_selectInput$/);
+    find((node) => node.type === 'select').props.onChange({ target: { value } });
+    const modelId = find((node) => node.props['aria-label'] === '模型 ID 1').props.value;
+    const options = find((node) => node.props['aria-label'] === '模型选项 1');
+    assert.equal(options.props.disabled, false);
+    options.props.onClick({ currentTarget: { focus() {} } });
+    const input = () => find((node) => 'data-mo-image-input-settings' in node.props);
+    const output = () => find((node) => 'data-mo-image-output-settings' in node.props);
+    assert.equal(input().type, 'details');
+    assert.equal(output().props['data-mo-image-output-settings'], modelId);
+    const inputLock = () => list(input().children[0], (node) => 'data-mo-image-params-lock' in node.props)[0];
+    const outputLock = () => list(output().children[0], (node) => node.props['data-lock-key'] === 'operations')[0];
+    assert.equal(inputLock().props['aria-pressed'], 'true');
+    assert.equal(outputLock().props['aria-pressed'], 'true');
+    assert.equal(button(input().children[0], '一键配置').props.disabled, true);
+    await button(settings(kind), '一键配置所有模型').props.onClick();
+    assert.match(text(settings(kind)), /都上锁了/);
+    inputLock().props.onClick();
+    outputLock().props.onClick();
+    const inputBox = (name) => list(input(), (node) => node.props['data-param-box'] === name)[0];
+    const modelName = list(inputBox('model'), (node) => 'data-media-model-id' in node.props)[0];
+    assert.ok(modelName);
+    assert.equal(modelName.props.value ?? text(modelName), modelId);
+    assert.ok(modelName.props.readOnly === true || modelName.type !== 'input');
+    assert.equal(find((node) => 'data-mo-image-detect-protocol' in node.props), undefined);
+    const format = () => inputBox('enum:format');
+    assert.match(text(output()), /继承提供商设置/);
+    if (kind === 'audio') {
+      assert.doesNotMatch(text(output()), /\bmp3_44100_128\b/);
+      assert.equal(inputBox('size'), undefined);
+      assert.equal(inputBox('enum:quality'), undefined);
+      const reference = inputBox('audio-reference');
+      assert.match(text(reference), /参考音频/);
+      assert.match(text(reference), /不支持/);
+      assert.equal(list(format(), (node) => node.props.type === 'radio')[0].props.checked, true);
+      list(format(), (node) => node.props.type === 'radio')[1].props.onChange();
+    } else {
+      const size = inputBox('size');
+      assert.ok(size);
+      assert.equal(inputBox('enum:quality'), undefined);
+      const ratio = list(size, (node) => node.props['data-param-box'] === 'enum:ratio')[0];
+      assert.ok(list(size, (node) => node.props['data-param-box'] === 'enum:resolution')[0]);
+      assert.match(text(inputBox('image')), /不支持/);
+      assert.equal(list(input(), (node) => node.props['data-param-box'] === 'enum:duration').length, 0);
+      assert.equal(list(input(), (node) => node.props['aria-label'] === '时长（秒）')[0].props.type, 'number');
+      list(ratio, (node) => node.props.type === 'radio')[1].props.onChange();
+    }
+    await button(input().children[0], '一键配置').props.onClick();
+    assert.match(text(input()), /已填充模型的输入设置/);
+    await button(input().children[0], '一键配置').props.onClick();
+    assert.match(text(input()), /已保留当前输入设置/);
+    outputLock().props.onClick();
+    const control = list(output(), (node) => node.type === 'select')[0];
+    if (kind === 'audio') assert.equal(list(format(), (node) => node.props.type === 'radio')[0].props.disabled, false);
+    assert.equal(control.props.disabled, true);
+    await find((node) => node.type === 'form').props.onSubmit({ preventDefault() {} });
+    const entrySaved = writes.at(-1).config.providers.at(-1).modelOptions[modelId];
+    assert.deepEqual(entrySaved.locked, { input: false });
+    const optionsSaved = entrySaved.options;
+    assert.deepEqual(optionsSaved, kind === 'audio'
+      ? { voice: 'JBFqnCBsd6RMkjVDRZzb', format: 'mp3_44100_64' }
+      : { ratio: '9:16', resolution: '720P', duration: 5 });
+  }
+});
+
+test('preset common rows share image actions and row locks survive one-click configuration', async () => {
+  const model = 'gen4.5';
+  const provider = { id: 'clip', name: 'Runway', protocol: 'runway', presetId: 'runway',
+    baseUrl: 'https://api.dev.runwayml.com/v1', models: [model], modelOptions: { [model]: { locked: { input: false } } } };
+  const { settings, writes } = loadClient({ videoConfig: { providers: [provider], active: { providerId: provider.id, model } } });
+  const view = () => settings('video');
+  view();
+  await tick();
+  button(view(), '编辑').props.onClick();
+  list(view(), (node) => node.props['aria-label'] === '模型选项 1')[0].props.onClick({ currentTarget: { focus() {} } });
+  const table = () => list(view(), (node) => node.props['data-param-table'] === 'common')[0];
+  const find = (label) => list(table(), (node) => node.props['aria-label'] === label)[0];
+  assert.equal(find('参数名 1').props.value, 'prompt');
+  assert.equal(find('暴露 1').props['aria-pressed'], 'true');
+  assert.equal(find('暴露 1').props.disabled, true);
+  assert.equal(find('删除参数 1'), undefined);
+  assert.equal(find('参数名 2').props.value, 'duration');
+  find('锁定该键 2').props.onClick();
+  await button(view(), '一键配置所有模型').props.onClick();
+  assert.equal(find('锁定该键 2').props['aria-pressed'], 'true');
+  find('暴露 2').props.onClick();
+  assert.equal(find('暴露 2').props['aria-pressed'], 'true');
+  find('删除参数 2').props.onClick();
+  assert.ok(find('参数名 2'));
+  find('确认删除？ 2').props.onClick();
+  assert.equal(find('参数名 2'), undefined);
+  await list(view(), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  const entry = writes[0].config.providers[0].modelOptions[model];
+  assert.deepEqual(entry.hiddenParams, ['duration']);
+  assert.deepEqual(entry.lockedParams, []);
+  assert.equal(Object.hasOwn(entry.options, 'duration'), false);
+});
+
+test('ComfyUI audio and video catalogs fetch live models and parse individual workflows', async () => {
+  const workflow = '{"1":{"class_type":"Text","inputs":{"text":"{{prompt}}","volume":0.75}}}';
+  for (const kind of ['audio', 'video']) {
+    const protocol = 'comfyui-' + kind;
+    const provider = {
+      id: 'comfy', name: 'ComfyUI', protocol, presetId: protocol, baseUrl: 'http://127.0.0.1:8188',
+      models: ['first', 'locked'], workflow, modelOptions: { locked: { locked: { input: true }, workflow } }
+    };
+    const config = { providers: [provider], active: { providerId: 'comfy', model: 'first' } };
+    const { settings, discoveries, workflows } = loadClient({ [kind + 'Config']: config });
+    const tree = () => settings(kind);
+    tree();
+    await tick();
+    button(tree(), '编辑').props.onClick();
+    const actions = list(tree(), (node) => 'data-mo-image-catalog-actions' in node.props)[0];
+    assert.deepEqual(list(actions, (node) => node.type === 'button').map((node) => text(node)), ['获取可用模型']);
+    await button(actions, '获取可用模型').props.onClick();
+    assert.equal(discoveries[0].kind, kind);
+    assert.equal(discoveries[0].provider.protocol, protocol);
+    const dialog = list(tree(), (node) => node.props.role === 'dialog')[0];
+    assert.match(text(dialog), /Local voice/);
+    for (let index = 1; index <= 2; index++) {
+      list(tree(), (node) => node.props['aria-label'] === '模型选项 ' + index)[0].props.onClick({ currentTarget: { focus() {} } });
+      const input = list(tree(), (node) => 'data-mo-image-input-settings' in node.props)[0];
+      assert.doesNotMatch(text(input), /一键配置/);
+      const parse = button(input, '解析工作流');
+      assert.equal(parse.props.disabled, index === 2);
+      if (index === 1) {
+        await parse.props.onClick();
+        const parameter = list(tree(), (node) => node.props['aria-label'] === '默认值 2')[0];
+        assert.equal(parameter.props.value, '0.75');
+      }
+    }
+    assert.deepEqual(workflows, [workflow]);
   }
 });
 
@@ -442,20 +1027,10 @@ test('one audio preset shows all three types in model settings and tags them in 
   const preset = list(form(), (node) => node.props['aria-label'] === '提供商')[0];
   assert.deepEqual(list(preset, (node) => node.type === 'option' && /^elevenlabs/.test(node.props.value || ''))
     .map((node) => node.props.value), ['elevenlabs']);
-  const selectRow = (model) => {
-    const row = list(form(), (node) => /_modelRow$/.test(node.props.className || '') &&
-      list(node, (child) => child.type === 'input' && child.props.value === model).length)[0];
-    list(row, (node) => node.props['data-mo-image-model-options'] === 'available')[0].props.onClick({ currentTarget: { focus() {} } });
-    const panel = list(form(), (node) => 'data-mo-image-input-settings' in node.props)[0];
-    return { panel, type: list(panel, (node) => node.type === 'select')[0] };
-  };
-  for (const [id, type, setting] of [
-    ['eleven_v4', 'speech', '音色'], ['music_v2', 'music', '纯音乐'], ['eleven_text_to_sound_v3', 'sound-effects', '循环']
-  ]) {
-    const row = selectRow(id);
-    assert.equal(row.type.props.value, type);
-    assert.match(text(row.panel), new RegExp(setting));
-  }
+  preset.props.onChange({ target: { value: 'elevenlabs' } });
+  assert.equal(button(form(), '选择预设模型').props.className, button(form(), '获取可用模型').props.className);
+  assert.ok(list(form(), (node) => /_modelRow$/.test(node.props.className || '')).every((row) =>
+    list(row, (node) => node.props['data-mo-image-model-options'] === 'available')[0]?.props.disabled === false));
   await form().props.onSubmit({ preventDefault() {} });
   assert.equal(writes[0].config.providers.at(-1).presetId, 'elevenlabs');
   assert.ok(writes[0].config.providers.at(-1).models.includes('music_v2'));
@@ -464,7 +1039,7 @@ test('one audio preset shows all three types in model settings and tags them in 
   button(seat(), '音频').props.onClick();
   button(seat(), '模型').props.onClick();
   for (const [id, type, label] of [['eleven_v4', 'speech', '语音'], ['music_v2', 'music', '音乐'], ['eleven_text_to_sound_v3', 'sound-effects', '音效']]) {
-    const row = button(seat(), id);
+    const row = button(seat(), presets.elevenlabs.catalogNames[id]);
     const tag = list(row, (node) => node.props['data-mo-audio-model-type'] === type)[0];
     assert.equal(text(tag), label);
     assert.equal(row.children[0].children[1], tag);
@@ -483,18 +1058,62 @@ test('media settings reuse the image catalog rows, selection dialog and reorder 
     return row.children.filter(Boolean).map((node) => node.props.className);
   };
   assert.deepEqual(rowClasses(settings('image')), rowClasses(settings('audio')));
+  const parameterTableStyle = (kind) => {
+    const form = settings(kind);
+    const options = list(form, (node) => node.props['aria-label'] === '模型选项 1')[0];
+    options.props.onClick({ currentTarget: { focus() {} } });
+    const table = list(settings(kind), (node) => node.props['data-param-table'] === 'common')[0];
+    const head = list(table, (node) => node.props['data-param-grid'] === 'params:head')[0];
+    const row = list(table, (node) => node.props['data-param-grid'] === 'params:row')[0];
+    const cells = row.children.map((cell) => cell.props['data-param-cell']);
+    const styles = row.children.slice(0, 4).map((cell) => list(cell, (node) => ['input', 'select'].includes(node.type))[0].props.style);
+    return { frame: table.props.style, header: head.children.map(text), cells, grid: row.props.style, styles };
+  };
+  assert.deepEqual(parameterTableStyle('audio'), parameterTableStyle('image'));
+  const detection = (tree) => list(tree, (node) => 'data-mo-image-detect-protocol' in node.props)[0];
+  const protocolControl = (tree) => {
+    const field = list(tree, (node) => 'data-mo-protocol-field' in node.props)[0];
+    assert.ok(field);
+    const row = list(field, (node) => 'data-mo-image-protocol-row' in node.props)[0];
+    assert.ok(row);
+    const select = list(row, (node) => 'data-mo-image-protocol' in node.props)[0];
+    assert.equal(select.type, 'select');
+    assert.equal(list(row, (node) => 'data-mo-image-detect-protocol' in node.props).length, 1);
+    return select;
+  };
+  const imageDetect = detection(settings('image'));
+  const imageSelect = protocolControl(settings('image'));
+  assert.ok(imageDetect);
+  for (const kind of ['audio', 'video']) {
+    button(settings(kind), '添加模型提供商').props.onClick();
+    button(settings(kind), '自定义模型 API').props.onClick();
+    const tree = settings(kind);
+    const detect = detection(tree);
+    const select = protocolControl(tree);
+    assert.equal(select.props.className, imageSelect.props.className);
+    assert.deepEqual(select.props.style, imageSelect.props.style);
+    assert.equal(detect.props.className, imageDetect.props.className);
+    assert.deepEqual(detect.props.style, imageDetect.props.style);
+    assert.doesNotMatch(text(tree), /获取预设模型|选择预设模型/);
+  }
 
-  button(settings('audio'), '添加模型提供商').props.onClick();
-  button(settings('audio'), '自定义模型 API').props.onClick();
   const find = (match) => list(settings('audio'), match)[0];
   const change = (node, value) => node.props.onChange({ target: { value } });
   change(find((node) => node.props.type === 'url'), 'https://tts.test/v1');
-  change(find((node) => node.props['aria-label'] === 'API 协议'), 'openai-compatible-speech');
+  pickMediaProtocol(() => settings('audio'), 'openai-compatible-speech');
+  assert.equal(find((node) => node.props.name === 'route-models'), undefined);
   await button(settings('audio'), '获取可用模型').props.onClick();
   assert.equal(discoveries[0].provider.protocol, 'openai-compatible-speech');
-  const dialog = find((node) => node.props.role === 'dialog');
-  assert.equal(dialog.props['aria-label'], '选择模型');
-  for (const checkbox of list(dialog, (node) => node.props.type === 'checkbox')) checkbox.props.onChange();
+  assert.equal(discoveries[0].provider.modelsPath || '', '');
+  const dialog = () => find((node) => node.props.role === 'dialog');
+  assert.equal(dialog().props['aria-label'], '选择模型');
+  const checkboxes = () => list(dialog(), (node) => node.props.type === 'checkbox');
+  assert.equal(checkboxes().length, 2);
+  const showAll = checkboxes().find((checkbox) => checkbox.props.checked === false);
+  assert.ok(showAll);
+  showAll.props.onChange({ target: { checked: true } });
+  assert.equal(checkboxes().length, 3);
+  assert.ok(checkboxes().every((checkbox) => checkbox.props.checked));
   button(settings('audio'), '更新列表').props.onClick();
   find((node) => node.props['aria-label'] === '调整模型顺序 2').props.onKeyDown({
     key: 'ArrowUp', preventDefault() {}, stopPropagation() {}
@@ -503,6 +1122,291 @@ test('media settings reuse the image catalog rows, selection dialog and reorder 
   const saved = writes[0].config.providers.at(-1);
   assert.deepEqual(saved.models, ['second-voice', 'local-voice']);
   assert.equal(saved.names['local-voice'], 'Local voice');
+  assert.equal(saved.modelsPath || '', '');
+});
+
+for (const [kind, native, requestPath] of [['audio', 'tencent-tts', '/speech'], ['video', 'runway', '/clips']]) {
+  test(kind + ' protocol shows its routes and reopens saved custom addresses', async () => {
+    const { settings, writes, discoveries } = loadClient();
+    const tree = () => settings(kind);
+    tree();
+    await tick();
+    button(tree(), '添加模型提供商').props.onClick();
+    button(tree(), '自定义模型 API').props.onClick();
+    const change = (node, value) => node.props.onChange({ target: { value } });
+    const routes = (formTree) => list(formTree, (node) => node.type === 'input' && /^route-/.test(node.props.name || ''));
+    const pick = (id) => pickMediaProtocol(tree, id);
+    const help = () => list(tree(), (node) => 'data-route-help' in node.props)[0].props['aria-description'];
+    const custom = 'custom-' + kind;
+    const protocol = list(tree(), (node) => node.type === 'select' && 'data-mo-image-protocol' in node.props)[0];
+    assert.equal(text(list(protocol, (node) => node.type === 'option' && node.props.value === custom)[0]), '自定义');
+    change(list(tree(), (node) => node.props.type === 'url')[0], 'https://media.test/v1');
+    pick(native);
+    assert.equal(routes(tree()).length, 0);
+    assert.match(help(), /请求地址/);
+    assert.doesNotMatch(help(), /文生图|图生图/);
+    if (kind === 'audio') {
+      assert.match(help(), /请求地址[^\n]*\/\s*(?:\n|$)/);
+      assert.match(help(), /获取模型列表[^\n]*不支持/);
+      pick('elevenlabs');
+      assert.match(help(), /请求地址/);
+      for (const path of ['/text-to-speech/', '/music', '/sound-generation', '/models']) assert.ok(help().includes(path), path);
+    }
+    pick(custom);
+    assert.deepEqual(routes(tree()).map((node) => node.props.name), ['route-generate', 'route-models']);
+    assert.match(text(tree()), /请求地址/);
+    assert.equal(list(tree(), (node) => node.type === 'button' && text(node).includes('获取可用模型')).length, 0);
+    change(routes(tree())[0], requestPath);
+    change(routes(tree())[1], '/directory');
+    assert.ok(help().includes(requestPath));
+    assert.ok(help().includes('/directory'));
+    await button(tree(), '获取可用模型').props.onClick();
+    assert.equal(discoveries[0].provider.modelsPath, '/directory');
+    button(tree(), '更新列表').props.onClick();
+    const response = list(tree(), (node) => node.type === 'select' &&
+      list(node, (child) => child.props.value === 'binary').length > 0)[0];
+    change(response, 'binary');
+    await list(tree(), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+    const saved = writes[0].config.providers.at(-1);
+    assert.equal(saved.protocol, custom);
+    assert.equal(saved.request.path, requestPath);
+    assert.equal(saved.modelsPath, '/directory');
+
+    const fresh = loadClient({ [kind + 'Config']: { providers: [saved], active: { providerId: saved.id, model: saved.models[0] } } });
+    const reopened = () => fresh.settings(kind);
+    reopened();
+    await tick();
+    button(reopened(), '编辑').props.onClick();
+    assert.deepEqual(routes(reopened()).map((node) => node.props.value), [requestPath, '/directory']);
+    pickMediaProtocol(reopened, native);
+    assert.equal(routes(reopened()).length, 0);
+    assert.doesNotMatch(list(reopened(), (node) => 'data-route-help' in node.props)[0].props['aria-description'], /\/directory/);
+  });
+}
+
+test('existing custom providers keep their native protocol catalog override after an unrelated edit', async () => {
+  const provider = { ...audio.providers[0], presetId: '', protocol: 'openai-compatible-speech', modelsPath: '/legacy-list' };
+  const { settings, discoveries, writes } = loadClient({ audioConfig: { ...audio, providers: [provider] } });
+  const tree = () => settings('audio');
+  tree();
+  await tick();
+  button(tree(), '编辑').props.onClick();
+  assert.equal(list(tree(), (node) => node.props.name === 'route-models').length, 0);
+  const help = list(tree(), (node) => 'data-route-help' in node.props)[0];
+  assert.match(help.props['aria-description'], /\/legacy-list/);
+  await button(tree(), '获取可用模型').props.onClick();
+  assert.equal(discoveries[0].provider.modelsPath, '/legacy-list');
+  button(list(tree(), (node) => node.props.role === 'dialog')[0], '取消').props.onClick();
+  await list(tree(), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  assert.equal(writes[0].config.providers[0].modelsPath, '/legacy-list');
+});
+
+test('the preset model chooser restores built-in models without calling the remote catalog', async () => {
+  const { settings, discoveries, writes } = loadClient();
+  settings('audio');
+  await tick();
+  button(settings('audio'), '编辑').props.onClick();
+  assert.doesNotMatch(text(settings('audio')), /获取可用模型|选择预设模型/);
+  button(settings('audio'), '获取预设模型').props.onClick();
+  const dialog = list(settings('audio'), (node) => node.props.role === 'dialog')[0];
+  assert.match(text(dialog), /Narrator 1/);
+  assert.equal(discoveries.length, 0);
+  const model = list(dialog, (node) => node.type === 'input' && node.props.type === 'checkbox').at(-1);
+  model.props.onChange();
+  button(settings('audio'), '更新列表').props.onClick();
+  await list(settings('audio'), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  assert.ok(writes[0].config.providers[0].models.includes('narrator-1'));
+
+  button(settings('video'), '编辑').props.onClick();
+  assert.doesNotMatch(text(settings('video')), /获取可用模型|选择预设模型/);
+  button(settings('video'), '获取预设模型').props.onClick();
+  const videoDialog = list(settings('video'), (node) => node.props.role === 'dialog')[0];
+  assert.match(text(videoDialog), /Movie 1/);
+  assert.equal(discoveries.length, 0);
+});
+
+test('speech controls label the neutral level and display manual values as saved', async () => {
+  const model = 'seed-tts-2.0';
+  const audioConfig = {
+    providers: [{ id: 'doubao', name: '豆包', presetId: 'doubao-tts-v3', models: [model], options: { speed: 20 } }],
+    active: { providerId: 'doubao', model }
+  };
+  const { seat, writes } = loadClient({ audioConfig });
+  seat();
+  await tick();
+  trigger(seat()).props.onClick();
+  button(seat(), '音频').props.onClick();
+  button(seat(), '音频配置').props.onClick();
+  assert.equal(text(button(seat(), '音量').children[1]), '原始音量（0）');
+  assert.equal(text(button(seat(), '语速').children[1]), '20');
+  assert.equal(text(button(seat(), '采样率').children[1]), '随音频格式');
+
+  button(seat(), '音量').props.onClick();
+  const volume = () => list(seat(), (node) => node.type === 'input' && node.props['aria-label'] === '音量')[0];
+  assert.equal(volume().props.value, 0);
+  volume().props.onChange({ target: { value: '15' } });
+  await volume().props.onBlur({ currentTarget: { value: '15', valueAsNumber: 15, validity: { valid: true } } });
+  assert.equal(writes[0].config.providers[0].modelOptions[model].options.volume, 15);
+  button(seat(), '返回').props.onClick();
+  assert.equal(text(button(seat(), '音量').children[1]), '15');
+});
+
+test('model and voice labels are shown while the stored selections still use IDs', async () => {
+  const model = 'qwen3-tts-flash';
+  const audioConfig = {
+    providers: [{ id: 'qwen', presetId: 'bailian-tts', name: '百炼', baseUrl: 'https://dashscope.aliyuncs.com',
+      models: [model], names: { [model]: '我的旁白' }, keyConfigured: true }],
+    active: { providerId: 'qwen', model }
+  };
+  const { settings, seat, writes } = loadClient({ audioConfig });
+  settings('audio');
+  seat();
+  await tick();
+  button(settings('audio'), '编辑').props.onClick();
+  const form = () => list(settings('audio'), (node) => node.type === 'form')[0];
+  const modelField = () => list(form(), (node) => node.props['aria-label'] === '模型 ID 1')[0];
+  assert.equal(modelField().props.value, model);
+  assert.equal(list(form(), (node) => node.props['aria-label'] === '显示名称 1')[0].props.value, '我的旁白');
+
+  trigger(seat()).props.onClick();
+  assert.equal(text(button(seat(), '音频').children[1]), '我的旁白');
+  button(seat(), '音频').props.onClick();
+  button(seat(), '音频配置').props.onClick();
+  assert.match(text(button(seat(), '音色')), /芊悦/);
+  button(seat(), '音色').props.onClick();
+  const voice = list(seat(), (node) => node.type === 'select' && node.props['aria-label'] === '音色')[0];
+  assert.equal(voice.props.value, 'Cherry');
+  assert.equal(text(list(voice, (node) => node.type === 'option' && node.props.value === 'Cherry')[0]), '芊悦');
+  assert.equal(list(voice, (node) => node.type === 'option' && node.props.value === '').length, 0);
+  assert.equal(text(list(voice, (node) => node.type === 'option' && node.props.value === 'Ethan')[0]), '晨煦');
+  await voice.props.onChange({ target: { value: 'Ethan' } });
+  assert.equal(writes[0].config.providers[0].modelOptions[model].options.voice, 'Ethan');
+});
+
+test('open voice mappings are editable defaults and the picker saves the real voice ID', async () => {
+  const provider = { id: 'el', models: ['eleven_v4'], protocol: 'elevenlabs', presetId: 'elevenlabs',
+    baseUrl: 'https://api.elevenlabs.io/v1', keyConfigured: true };
+  const { seat, settings, writes } = loadClient({ audioConfig: {
+    providers: [provider], active: { providerId: provider.id, model: provider.models[0] }
+  } });
+  seat();
+  settings('audio');
+  await tick();
+  const page = () => settings('audio');
+  button(page(), '编辑').props.onClick();
+  list(page(), (node) => node.props['aria-label'] === '模型选项 1')[0].props.onClick({ currentTarget: { focus() {} } });
+  list(page(), (node) => 'data-mo-image-params-lock' in node.props)[0].props.onClick();
+  const box = () => list(page(), (node) => node.props['data-param-box'] === 'enum:voice')[0];
+  assert.ok(box());
+  button(box(), '添加选项').props.onClick();
+  const control = (label) => list(box(), (node) => node.props['aria-label'] === label)[0];
+  control('值 2').props.onChange({ target: { value: 'my_voice_id' } });
+  control('选项名 2').props.onChange({ target: { value: '主旁白' } });
+  control('是否默认 2').props.onChange();
+  assert.equal(control('是否默认 2').props.checked, true);
+  await list(page(), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  const entry = writes[0].config.providers[0].modelOptions.eleven_v4;
+  assert.deepEqual(entry.optionMappings.voice, [{ value: 'my_voice_id', label: '主旁白' }]);
+  assert.equal(entry.options.voice, 'my_voice_id');
+
+  trigger(seat()).props.onClick();
+  button(seat(), '音频').props.onClick();
+  button(seat(), '音频配置').props.onClick();
+  assert.match(text(button(seat(), '音色')), /主旁白/);
+  button(seat(), '音色').props.onClick();
+  const voicePicker = list(seat(), (node) => node.type === 'select' && node.props['aria-label'] === '音色')[0];
+  assert.equal(voicePicker.props.value, 'my_voice_id');
+  assert.equal(text(list(voicePicker, (node) => node.props.value === 'my_voice_id' && node.type === 'option')[0]), '主旁白');
+});
+
+test('fixed enum choices support deletion, default fallback, restoration, and locks', async () => {
+  const model = 'gateway/cogvideox-3@latest';
+  const provider = { id: 'zhipu', name: 'Zhipu', protocol: 'zhipu-video', presetId: 'zhipu-video',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4', models: [model], modelOptions: { [model]: { locked: { input: false } } } };
+  const { settings, writes } = loadClient({ videoConfig: { providers: [provider], active: { providerId: provider.id, model } } });
+  const view = () => settings('video');
+  view();
+  await tick();
+  button(view(), '编辑').props.onClick();
+  list(view(), (node) => node.props['aria-label'] === '模型选项 1')[0].props.onClick({ currentTarget: { focus() {} } });
+  const input = () => list(view(), (node) => 'data-mo-image-input-settings' in node.props)[0];
+  const box = () => list(input(), (node) => node.props['data-param-box'] === 'enum:quality')[0];
+  const size = list(input(), (node) => node.props['data-param-box'] === 'size')[0];
+  assert.ok(size);
+  assert.equal(list(size, (node) => node.props['data-param-box'] === 'enum:quality').length, 0);
+  const reference = list(input(), (node) => node.props['data-param-box'] === 'image')[0];
+  assert.match(text(reference), /首帧|首尾帧/);
+  const radios = () => list(box(), (node) => node.props.type === 'radio');
+  const action = (label) => list(box(), (node) => node.type === 'button' && node.props['aria-label'] === label)[0];
+  assert.equal(radios().length, 2);
+  assert.equal(radios()[0].props.checked, true);
+  assert.equal(list(box(), (node) => node.props['data-param-cell'] === 'actions')[0].props.style.justifyContent, 'center');
+  action('删除该选项 1').props.onClick();
+  assert.equal(radios().length, 1);
+  assert.equal(radios()[0].props.checked, true);
+  assert.equal(action('删除该选项 1').props.disabled, true);
+  button(box(), '添加选项').props.onClick();
+  list(box(), (node) => node.type === 'select')[0].props.onChange({ target: { value: '0' } });
+  assert.equal(radios().length, 2);
+  assert.equal(radios()[1].props.checked, true);
+  action('删除该选项 1').props.onClick();
+  await button(view(), '一键配置所有模型').props.onClick();
+  await list(view(), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  const entry = writes[0].config.providers[0].modelOptions[model];
+  assert.deepEqual(entry.optionMappings.quality, [{ value: 'speed', label: '', hidden: true }]);
+  assert.equal(entry.options.quality, 'quality');
+  assert.equal(entry.options.fps, 30);
+});
+
+test('one-click configuration assigns the correct defaults to every aliased preset model', async () => {
+  const { client } = loadClient();
+  for (const preset of Object.values(MEDIA_PRESETS)) {
+    if (!preset.catalogModels.length) continue;
+    const models = preset.catalogModels.map((model) => 'workspace/proxy-' + model + '@20261128');
+    const provider = { id: 'preset', protocol: preset.id, name: preset.label, models,
+      baseUrl: preset.baseUrl || 'https://media.test/v1', modelOptions: {} };
+    const { settings, writes } = loadClient({
+      [preset.kind + 'Config']: { providers: [provider], active: { providerId: provider.id, model: models[0] } }
+    });
+    const view = () => settings(preset.kind);
+    view();
+    await tick();
+    button(view(), '编辑').props.onClick();
+    await button(view(), '一键配置所有模型').props.onClick();
+    await list(view(), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+    const saved = writes[0].config.providers[0];
+    assert.deepEqual(saved.models, models, preset.id);
+    for (const [index, model] of preset.catalogModels.entries()) {
+      const alias = models[index];
+      assert.equal(client.mediaModelIdOf(preset, alias), model, preset.id);
+      const type = Object.keys(preset.audioTypes || {}).find((name) => preset.audioTypes[name].models.includes(model));
+      const plain = client.mediaOptionSpecFor(preset, model, type);
+      assert.deepEqual(client.mediaOptionSpecFor(preset, alias, type), plain, preset.id);
+      const defaults = Object.fromEntries(Object.entries(plain)
+        .filter(([, spec]) => spec.default !== undefined)
+        .map(([key, spec]) => [key, spec.default]));
+      assert.deepEqual(saved.modelOptions[alias]?.options || {}, defaults, preset.id + '/' + model);
+    }
+  }
+});
+
+test('opaque audio and video model IDs remain visible in the settings catalog and picker', async () => {
+  const opaque = 'voice-catalog/c040d762-2301-49eb-bbd3-cf2d886f74ff';
+  const configs = Object.fromEntries([['audio', audio], ['video', video]].map(([kind, fixture]) => {
+    const provider = { ...fixture.providers[0], models: [opaque] };
+    return [kind + 'Config', { providers: [provider], active: { providerId: provider.id, model: opaque } }];
+  }));
+  const { seat, settings } = loadClient(configs);
+  seat();
+  await tick();
+  trigger(seat()).props.onClick();
+  for (const [kind, label] of [['audio', '音频'], ['video', '视频']]) {
+    button(settings(kind), '编辑').props.onClick();
+    const field = list(settings(kind), (node) => node.props['aria-label'] === '模型 ID 1')[0];
+    assert.equal(field.props.value, opaque);
+    assert.match(text(button(seat(), label)), /c040d762-2301-49eb-bbd3-cf2d886f74ff/);
+  }
+  assert.doesNotMatch(text(seat()), /未命名模型/);
 });
 
 test('image quality values retain provider order and put Auto next to Off', () => {
@@ -512,6 +1416,497 @@ test('image quality values retain provider order and put Auto next to Off', () =
   }), (level) => level.value), ['off', 'auto', 'low', 'medium', 'high']);
   assert.equal(client.qualityRailLevels(null).length, 0);
 });
+
+test('image settings hide unsupported capabilities and leave a submenu if its capability disappears', async () => {
+  const { client, seat } = loadClient();
+  await tick();
+  const setCapabilities = (quality, control) => client.applyCatalog({ capabilities: [{
+    providerId: 'image1',
+    models: [{ model: 'example-image', quality, size: { control } }]
+  }] });
+  setCapabilities({ options: [{ value: 'off' }, { value: 'high' }] }, 'wh');
+  trigger(seat()).props.onClick();
+  button(seat(), '图像').props.onClick();
+  assert.ok(button(seat(), '尺寸'));
+  button(seat(), '质量').props.onClick();
+  assert.equal(list(seat(), (node) => node.props.role === 'menuitemradio').length, 3);
+
+  setCapabilities(null, 'none');
+  const current = seat();
+  assert.ok(button(current, '模型'));
+  assert.ok(button(current, '提示词优化'));
+  assert.doesNotMatch(text(current), /质量|尺寸/);
+  assert.equal(list(current, (node) => node.props.role === 'menuitemradio').length, 0);
+});
+
+test('the Codex media category uses reference rows and models without quality stay locked at Ultra', async () => {
+  const { seat, writes, clickOutside } = loadClient({ codexSelector: true });
+  const marked = (tree, marker) => list(tree, (node) => marker in node.props)[0];
+  const rail = () => list(seat(), (node) => node.props.role === 'slider')[0];
+  seat();
+  await tick();
+  trigger(seat()).props.onClick();
+  const categories = seat();
+  assert.equal(marked(categories, 'data-mo-media-codex-card'), undefined);
+  assert.ok(marked(categories, 'data-mo-media-codex-popover'));
+  const rows = list(categories, (node) => node.props.className === 'cmes-row');
+  assert.deepEqual(rows.map((node) => text(node.children[0])), ['图像', '音频', '视频']);
+  for (const row of rows) {
+    const value = list(row, (node) => node.props.className === 'cmes-rowValue')[0];
+    assert.equal(value.children[0].props.className, 'cmes-rowFast cmes-star');
+    assert.equal(value.children[1].props.className, 'cmes-rowCaption');
+  }
+  for (const [category, title] of [['图像', '生图模型'], ['音频', '音频模型'], ['视频', '视频模型']]) {
+    button(seat(), category).props.onClick();
+    const tree = seat();
+    const card = marked(tree, 'data-mo-media-codex-card');
+    assert.ok(card.props.className.includes('cmes-pane'));
+    assert.equal(marked(tree, 'data-mo-media-codex-popover').props['aria-label'], title);
+    assert.equal(marked(tree, 'data-mo-media-back'), undefined);
+    assert.ok(!list(tree, (node) => node.props.className === 'cmes-head').length);
+    const star = list(card, (node) => node.props.className === 'cmes-star')[0];
+    assert.equal(list(star, (node) => node.type === 'path').length, 3);
+    assert.equal(rail().props['aria-valuetext'], 'Ultra');
+    assert.equal(rail().props['aria-disabled'], true);
+    assert.equal(rail().props.onPointerDown, undefined);
+    assert.equal(rail().props.onKeyDown, undefined);
+    clickOutside();
+    assert.equal(trigger(seat()).props['aria-expanded'], true);
+    assert.ok(button(seat(), '图像'));
+  }
+  button(seat(), '音频').props.onClick();
+  list(seat(), (node) => node.props.className === 'cmes-modelLink')[0].props.onClick();
+  assert.equal(list(seat(), (node) => node.props.role === 'searchbox').length, 0);
+  button(seat(), 'Audio provider').props.onClick();
+  assert.equal(list(seat(), (node) => node.props.role === 'searchbox').length, 1);
+  assert.ok(list(seat(), (node) => node.props.className === 'cmes-viewport view2')[0]);
+  assert.ok(marked(seat(), 'data-mo-media-back'));
+  assert.equal(text(list(seat(), (node) => node.props.className === 'cmes-title')[0]), 'Audio provider');
+  button(seat(), 'Audio 2').props.onClick();
+  await tick();
+  assert.match(text(marked(seat(), 'data-mo-media-codex-card')), /Audio 2/);
+  assert.deepEqual(writes[0].config.active, { providerId: 'audio1', model: 'audio-2' });
+  assert.equal(writes[0].config.providers[0].modelOptions, undefined);
+  clickOutside();
+  assert.ok(button(seat(), '音频'));
+  clickOutside();
+  assert.equal(trigger(seat()).props['aria-expanded'], false);
+});
+
+test('Codex provider Auto uses the Image picker row and only marks the selected state', async () => {
+  for (const model of [image.active.model, 'auto']) {
+    const { seat } = loadClient({ codexSelector: true, imageConfig: { ...image, active: { ...image.active, model } } });
+    seat();
+    await tick();
+    trigger(seat()).props.onClick();
+    button(seat(), '图像').props.onClick();
+    list(seat(), (node) => node.props.className === 'cmes-modelLink')[0].props.onClick();
+    const row = () => list(seat(), (node) => node.type === 'button' && node.props.className === 'cmes-row')[0];
+    assert.equal(text(row()).trim(), '自动');
+    assert.equal(row().props['aria-pressed'], model === 'auto');
+    assert.equal(list(row(), (node) => node.props.className === 'cmes-rowDot').length, model === 'auto' ? 1 : 0);
+    assert.equal(row().props.onMouseEnter, undefined);
+    assert.equal(row().props.onMouseMove, undefined);
+    row().props.onFocus();
+    assert.equal(row().props['data-highlighted'], undefined);
+    assert.equal(row().props['data-option-index'], undefined);
+  }
+});
+
+test('Codex shows and saves Auto for audio and video using the current provider catalog', async () => {
+  const audioConfig = { ...audio, providers: [{ id: 'empty', name: 'Empty', models: [] }, ...audio.providers] };
+  const { seat, writes } = loadClient({ codexSelector: true, audioConfig });
+  const byClass = (className) => list(seat(), (node) => node.props.className === className)[0];
+  const auto = () => button(seat(), '自动');
+  seat();
+  await tick();
+  for (const [label, kind, fixture] of [['音频', 'audio', audio], ['视频', 'video', video]]) {
+    trigger(seat()).props.onClick();
+    button(seat(), label).props.onClick();
+    byClass('cmes-modelLink').props.onClick();
+    assert.equal(text(byClass('cmes-row')).trim(), '自动');
+    assert.equal(auto().props['aria-pressed'], false);
+    auto().props.onClick();
+    await tick();
+    assert.equal(writes.at(-1).kind, kind);
+    assert.deepEqual(writes.at(-1).config.active, { providerId: fixture.active.providerId, model: 'auto' });
+    assert.deepEqual(writes.at(-1).config.providers.at(-1).models, fixture.providers[0].models);
+    assert.match(text(byClass('cmes-modelLink')), /自动/);
+    byClass('cmes-modelLink').props.onClick();
+    assert.equal(auto().props['aria-pressed'], true);
+    assert.ok(list(auto(), (node) => node.props.className === 'cmes-rowDot')[0]);
+    trigger(seat()).props.onClick();
+  }
+});
+
+for (const codexSelector of [false, true]) {
+  test('shared model browser searches all categories and keeps selection and focus in ' + (codexSelector ? 'Codex' : 'native'), async () => {
+    for (const [label, fixture] of [['图像', image], ['音频', audio], ['视频', video]]) {
+      const { seat } = loadClient({ codexSelector });
+      seat();
+      await tick();
+      trigger(seat()).props.onClick();
+      button(seat(), label).props.onClick();
+      if (codexSelector) {
+        list(seat(), (node) => node.props.className === 'cmes-modelLink')[0].props.onClick();
+        const header = () => list(seat(), (node) => node.props.className === 'cmes-title')[0];
+        const back = () => list(seat(), (node) => 'data-mo-media-back' in node.props)[0].props.onClick();
+        const provider = () => button(seat(), fixture.providers[0].name);
+        assert.equal(text(header()), '提供商');
+        assert.equal(text(provider()).trim(), fixture.providers[0].name);
+        assert.equal(list(provider(), (node) => node.props.className === 'cmes-rowValue').length, 0);
+        back();
+        assert.ok(list(seat(), (node) => node.props.role === 'slider')[0]);
+        list(seat(), (node) => node.props.className === 'cmes-modelLink')[0].props.onClick();
+        provider().props.onClick();
+      } else {
+        button(seat(), '模型').props.onClick();
+      }
+      const search = (value) => list(seat(), (node) => node.props.role === 'searchbox')[0].props.onChange({ target: { value } });
+      const rows = () => list(seat(), (node) => node.props.role === 'menuitemradio');
+      search(fixture.active.model.toUpperCase());
+      assert.equal(rows().length, 1);
+      assert.equal(rows()[0].props['aria-checked'], true);
+      assert.equal(rows()[0].props['data-option-index'], 0);
+      rows()[0].props.onFocus();
+      assert.equal(rows()[0].props['data-highlighted'], '');
+      search('unlisted model');
+      assert.equal(rows().length, 0);
+      if (codexSelector) {
+        assert.equal(text(list(seat(), (node) => node.props.className === 'cmes-title')[0]), fixture.providers[0].name);
+        list(seat(), (node) => 'data-mo-media-back' in node.props)[0].props.onClick();
+        assert.equal(list(seat(), (node) => node.props.role === 'searchbox').length, 0);
+        assert.ok(button(seat(), fixture.providers[0].name));
+        button(seat(), fixture.providers[0].name).props.onClick();
+        assert.equal(list(seat(), (node) => node.props.role === 'searchbox')[0].props.value, '');
+        assert.ok(rows().length > 0);
+      }
+      if (fixture === image && !codexSelector) {
+        search('自动');
+        assert.equal(rows().length, 1);
+        assert.match(text(rows()[0]), /自动/);
+      }
+    }
+  });
+}
+
+// Minimal elements for the VM harness. The ancestor chain also exercises clicks on
+// SVG children and text/icons nested in controls rather than just the button itself.
+function outsideElement(tag, { parent = null, editable = false, onClick = null } = {}) {
+  const element = {
+    localName: tag, tagName: tag.toUpperCase(), nodeType: 1, parentElement: parent,
+    isContentEditable: editable, onclick: onClick,
+    getAttribute(name) { return editable && name === 'contenteditable' ? 'true' : null; },
+    hasAttribute(name) { return this.getAttribute(name) !== null; },
+    matches(selectors) {
+      return selectors.split(',').some((part) => {
+        const selector = part.trim();
+        return selector === tag || (editable && selector.startsWith('[contenteditable'));
+      });
+    },
+    closest(selectors) {
+      return this.matches(selectors) ? this : parent?.closest(selectors) || null;
+    }
+  };
+  return element;
+}
+
+test('Codex closes the slider card when an external action is pressed and leaves its event alone', async () => {
+  const { seat, clickOutside, pressEscape } = loadClient({ codexSelector: true });
+  const openCard = () => {
+    trigger(seat()).props.onClick();
+    button(seat(), '图像').props.onClick();
+    assert.ok(list(seat(), (node) => node.props.role === 'slider').length);
+  };
+  seat();
+  await tick();
+  const buttonIcon = outsideElement('path', { parent: outsideElement('svg', { parent: outsideElement('button') }) });
+  const editor = outsideElement('div', { editable: true });
+  for (const target of [buttonIcon, outsideElement('textarea'), editor, outsideElement('div', { onClick() {} })]) {
+    openCard();
+    clickOutside(target);
+    assert.equal(trigger(seat()).props['aria-expanded'], false, target.tagName);
+  }
+  openCard();
+  trigger(seat()).props.onClick();
+  assert.equal(trigger(seat()).props['aria-expanded'], false);
+  openCard();
+  pressEscape();
+  assert.equal(trigger(seat()).props['aria-expanded'], false);
+});
+
+test('an outside paragraph distinguishes painted text from whitespace on the same line', async () => {
+  const { seat, clickOutside } = loadClient({ codexSelector: true });
+  const node = outsideElement('p');
+  const textNode = { nodeType: 3, textContent: 'Short line' };
+  node.childNodes = [textNode];
+  node.ownerDocument = {
+    createRange() {
+      return {
+        selectNodeContents(child) { assert.equal(child, textNode); },
+        getClientRects() { return [{ left: 10, top: 10, right: 85, bottom: 25 }]; }
+      };
+    }
+  };
+  seat();
+  await tick();
+  trigger(seat()).props.onClick();
+  button(seat(), '图像').props.onClick();
+  assert.ok(list(seat(), (item) => item.props.role === 'slider').length);
+  clickOutside(node, { clientX: 95, clientY: 17 });
+  assert.ok(button(seat(), '图像'));
+  button(seat(), '图像').props.onClick();
+  assert.ok(list(seat(), (item) => item.props.role === 'slider').length);
+  clickOutside(node, { clientX: 15, clientY: 17 });
+  assert.equal(trigger(seat()).props['aria-expanded'], false);
+});
+
+test('outside whitespace closes Codex submenus and a card without a slider', async () => {
+  const { seat, clickOutside } = loadClient({ codexSelector: true, videoConfig: { providers: [], active: {} } });
+  const clickClass = (className) => list(seat(), (node) => node.props.className === className)[0].props.onClick();
+  const go = (label) => button(seat(), label).props.onClick();
+  const browse = () => { go('音频'); clickClass('cmes-modelLink'); };
+  const options = () => { go('音频'); clickClass('cmes-tool cmes-reset'); };
+  seat();
+  await tick();
+  for (const navigate of [() => {}, browse, () => { browse(); go('Audio provider'); }, options,
+    () => { options(); go('语速'); }, () => go('视频')]) {
+    trigger(seat()).props.onClick();
+    navigate();
+    assert.equal(list(seat(), (node) => node.props.role === 'slider').length, 0);
+    clickOutside();
+    assert.equal(trigger(seat()).props['aria-expanded'], false);
+  }
+});
+
+test('a pointer inside the Codex card can open its model browser, while outside whitespace closes the native menu', async () => {
+  const { seat, clickOutside } = loadClient({ codexSelector: true });
+  seat();
+  await tick();
+  trigger(seat()).props.onClick();
+  button(seat(), '音频').props.onClick();
+  const menu = list(seat(), (node) => 'data-mo-media-codex-popover' in node.props)[0];
+  const target = outsideElement('button');
+  menu.props.ref.current = { contains: (node) => node === target };
+  clickOutside(target);
+  menu.props.ref.current = null;
+  list(seat(), (node) => node.props.className === 'cmes-modelLink')[0].props.onClick();
+  assert.ok(button(seat(), 'Audio provider'));
+  const native = loadClient();
+  native.seat();
+  await tick();
+  trigger(native.seat()).props.onClick();
+  button(native.seat(), '图像').props.onClick();
+  native.clickOutside();
+  assert.equal(trigger(native.seat()).props['aria-expanded'], false);
+});
+
+test('picker uses declared roles, groups and field types for a model with nonstandard parameter names', async () => {
+  const fieldOptions = {
+    quality: { label: 'Old quality field', type: 'number', default: 1 },
+    fidelity: { role: 'quality', label: 'Fidelity', type: 'string', default: 'draft', choices: ['draft', 'final'] },
+    framing: { group: 'size', label: 'Framing', type: 'string', choices: ['wide', 'tall'], default: 'wide' },
+    pixelCount: { group: 'size', label: 'Pixels', type: 'number', integer: true, min: 1, max: 100, default: 12 },
+    ratio: { group: '', label: 'Playback ratio', type: 'number', default: 1 },
+    note: { label: 'Note', type: 'string' },
+    detailed: { group: 'Finishing', label: 'Detail', type: 'boolean', default: true }
+  };
+  const catalogs = { movies: { ...presets.movies, options: fieldOptions } };
+  const { seat, writes } = loadClient({ codexSelector: true, catalogs });
+  const go = (label) => button(seat(), label).props.onClick();
+  seat();
+  await tick();
+  trigger(seat()).props.onClick();
+  go('视频');
+  const rail = list(seat(), (node) => node.props.role === 'slider')[0];
+  rail.props.onKeyDown({ key: 'End', preventDefault() {}, stopPropagation() {} });
+  await tick();
+  assert.deepEqual(writes.at(-1).config.providers[0].modelOptions['video-1'].options, { fidelity: 'final' });
+  const openSettings = () => list(seat(), (node) => node.props.className === 'cmes-tool cmes-reset')[0].props.onClick();
+  openSettings();
+  assert.ok(button(seat(), 'Playback ratio'));
+  assert.ok(button(seat(), 'Finishing'));
+  assert.ok(button(seat(), 'Old quality field'));
+  assert.doesNotMatch(text(seat()), /Fidelity/);
+  go('尺寸');
+  assert.ok(list(seat(), (node) => node.type === 'select' && node.props['aria-label'] === 'Framing').length);
+  const pixels = list(seat(), (node) => node.props['aria-label'] === 'Pixels' && node.props.type === 'number')[0];
+  assert.equal(pixels.props.step, 1);
+  assert.equal(pixels.props.max, 100);
+  assert.equal(list(seat(), (node) => node.props['aria-label'] === 'Playback ratio').length, 0);
+  const autoSize = list(seat(), (node) => node.props.type === 'checkbox')[0];
+  await autoSize.props.onChange({ target: { checked: true } });
+  assert.deepEqual(writes.at(-1).config.providers[0].modelOptions['video-1'].options,
+    { fidelity: 'final', framing: null, pixelCount: null });
+
+  const native = loadClient({ catalogs });
+  native.seat();
+  await tick();
+  trigger(native.seat()).props.onClick();
+  for (const label of ['视频', '视频配置', 'Note']) button(native.seat(), label).props.onClick();
+  const note = list(native.seat(), (node) => node.props['aria-label'] === 'Note' && node.props.type === 'text')[0];
+  assert.equal(note.props.maxLength, 2048);
+  button(native.seat(), '返回').props.onClick();
+  assert.ok(button(native.seat(), 'Fidelity'));
+});
+
+test('Codex quality rail handles refreshed capabilities while a level is being dragged', async () => {
+  const { seat, client } = loadClient({ codexSelector: true });
+  seat();
+  await tick();
+  const offer = (values) => client.applyCatalog({ capabilities: [{ providerId: image.active.providerId,
+    models: [{ model: image.active.model, quality: { options: values.map((value) => ({ value })) } }] }] });
+  offer(['low', 'medium', 'high', 'max']);
+  trigger(seat()).props.onClick();
+  button(seat(), '图像').props.onClick();
+  const slider = () => list(seat(), (node) => node.props.role === 'slider')[0];
+  slider().props.onPointerMove({ clientX: 199, pointerId: 7, currentTarget: {
+    getBoundingClientRect: () => ({ left: 0, width: 200 }), hasPointerCapture: () => true
+  } });
+  offer(['low', 'high']);
+  assert.equal(slider().props['aria-valuenow'], slider().props['aria-valuemax']);
+  assert.equal(slider().props['aria-valuetext'], 'Ultra');
+});
+
+test('the category star follows the selected model prompt setting', async () => {
+  const { seat, clickOutside } = loadClient({ codexSelector: true });
+  seat();
+  await tick();
+  trigger(seat()).props.onClick();
+  const hasStar = () => list(button(seat(), '音频'), (node) => node.props.className === 'cmes-rowFast cmes-star').length === 1;
+  assert.ok(hasStar());
+  button(seat(), '音频').props.onClick();
+  const fast = list(seat(), (node) => node.type === 'button' && node.props['aria-label'] === '提示词优化')[0];
+  assert.equal(fast.props['aria-pressed'], true);
+  await fast.props.onClick();
+  clickOutside();
+  assert.equal(hasStar(), false);
+});
+
+test('Codex quality changes persist a real video quality value and keep the other options', async () => {
+  const videoConfig = {
+    providers: [{ id: 'video1', name: 'CogVideoX', presetId: 'zhipu-video', models: ['cogvideox-3'],
+      modelOptions: { 'cogvideox-3': { options: { quality: 'speed', duration: 10 } } } }],
+    active: { providerId: 'video1', model: 'cogvideox-3' }
+  };
+  const { seat, writes } = loadClient({ codexSelector: true, videoConfig });
+  const rail = () => list(seat(), (node) => node.props.role === 'slider')[0];
+  seat();
+  await tick();
+  trigger(seat()).props.onClick();
+  button(seat(), '视频').props.onClick();
+  assert.equal(rail().props['aria-valuenow'], 1);
+  rail().props.onKeyDown({ key: 'End', preventDefault() {}, stopPropagation() {} });
+  await tick();
+  assert.deepEqual(writes[0].config.providers[0].modelOptions['cogvideox-3'].options, { quality: 'quality', duration: 10 });
+  assert.equal(rail().props['aria-valuetext'], 'Ultra');
+  assert.equal(rail().props['aria-disabled'], undefined);
+  list(seat(), (node) => node.props['aria-label'] === '其他设置')[0].props.onClick();
+  assert.ok(button(seat(), '尺寸'));
+  assert.ok(button(seat(), '时长'));
+  assert.doesNotMatch(text(seat()), /质量/);
+});
+
+test('image Auto displays a parameter only when a candidate can use it', async () => {
+  const imageConfig = {
+    ...image,
+    providers: [{ ...image.providers[0], models: ['example-image', 'second-image'] }],
+    active: { ...image.active, model: 'auto' }
+  };
+  const { client, seat } = loadClient({ imageConfig });
+  await tick();
+  const setCandidates = (second) => client.applyCatalog({ capabilities: [{
+    providerId: 'image1', models: [
+      { model: 'example-image', quality: null, size: { control: 'none' } },
+      { model: 'second-image', ...second }
+    ]
+  }] });
+  setCandidates({ quality: null, size: { control: 'none' } });
+  trigger(seat()).props.onClick();
+  button(seat(), '图像').props.onClick();
+  assert.doesNotMatch(text(seat()), /质量|尺寸/);
+
+  setCandidates({ quality: { options: [{ value: 'high' }] }, size: { control: 'prompt' } });
+  assert.ok(button(seat(), '质量'));
+  assert.ok(button(seat(), '尺寸'));
+});
+
+test('Codex other settings share headers and return to the proper panel', async () => {
+  const { seat } = loadClient({ codexSelector: true });
+  const one = (match) => list(seat(), match)[0];
+  const heading = () => text(one((node) => node.props.className === 'cmes-title'));
+  const back = () => one((node) => 'data-mo-media-back' in node.props).props.onClick();
+  const click = (label) => button(seat(), label).props.onClick();
+  seat();
+  await tick();
+  for (const [category, submenu, labels] of [
+    ['音频', '语速', ['语速']], ['视频', '尺寸', ['宽高比', '分辨率']]
+  ]) {
+    trigger(seat()).props.onClick();
+    click(category);
+    assert.equal(heading(), '');
+    one((node) => node.props['aria-label'] === '其他设置').props.onClick();
+    assert.equal(heading(), '其他设置');
+    click(submenu);
+    assert.equal(heading(), submenu);
+    const checkbox = () => one((node) => node.props.type === 'checkbox');
+    const control = (label) => one((node) => ['input', 'select'].includes(node.type) && node.props['aria-label'] === label);
+    const rows = () => list(seat(), (node) => node.props.style?.opacity === 0.5 &&
+      labels.some((label) => list(node, (child) => child.props['aria-label'] === label).length));
+    assert.equal(checkbox().props.checked, false);
+    await checkbox().props.onChange({ target: { checked: true } });
+    assert.equal(rows().length, labels.length);
+    for (const label of labels) assert.equal(control(label).props.disabled, true);
+    await checkbox().props.onChange({ target: { checked: false } });
+    assert.equal(rows().length, 0);
+    for (const label of labels) assert.equal(control(label).props.disabled, false);
+    back();
+    assert.equal(heading(), '其他设置');
+    back();
+    assert.ok(one((node) => node.props.role === 'slider'));
+    assert.equal(heading(), '');
+    trigger(seat()).props.onClick();
+  }
+});
+
+for (const codexSelector of [false, true]) {
+  test('automatic image size disables and greys the preset row in ' + (codexSelector ? 'Codex' : 'native'), async () => {
+    const { client, seat } = loadClient({ codexSelector });
+    seat();
+    await tick();
+    client.applyCatalog({ capabilities: [{ providerId: 'image1', models: [
+      { model: 'example-image', size: { control: 'preset', tiers: [{ value: '1K' }, { value: '2K' }] } }
+    ] }] });
+    const one = (match) => list(seat(), match)[0];
+    trigger(seat()).props.onClick();
+    button(seat(), '图像').props.onClick();
+    if (codexSelector) one((node) => node.props['aria-label'] === '其他设置').props.onClick();
+    else button(seat(), '尺寸').props.onClick();
+    const preset = () => button(seat(), '预设');
+    const checkbox = (label) => one((node) => node.props.type === 'checkbox' && node.props['aria-label'] === label);
+    const auto = () => checkbox('自动尺寸');
+    const strict = () => checkbox('严格');
+    assert.equal(preset().props.disabled, false);
+    assert.equal(preset().props.style, undefined);
+    assert.deepEqual(auto().props.style, strict().props.style);
+    if (codexSelector) {
+      assert.equal(text(one((node) => 'data-mo-media-size-value' in node.props)), '2K');
+      assert.equal(text(one((node) => node.props.className === 'cmes-title')), '其他设置');
+      preset().props.onClick();
+      assert.equal(text(one((node) => node.props.className === 'cmes-title')), '预设');
+      assert.ok(one((node) => node.props['aria-checked'] === true && node.props.className === 'cmes-model sel'));
+      one((node) => 'data-mo-media-back' in node.props).props.onClick();
+    }
+    auto().props.onChange({ target: { checked: true } });
+    assert.equal(preset().props.disabled, true);
+    assert.equal(preset().props.style.opacity, 0.5);
+    assert.equal(preset().props.onClick, undefined);
+    assert.notEqual(strict().props.disabled, true);
+    auto().props.onChange({ target: { checked: false } });
+    assert.equal(preset().props.disabled, false);
+    assert.equal(preset().props.style, undefined);
+  });
+}
 
 test('image preset tiers preserve the localized custom row and its size controls', async () => {
   const { client, seat } = loadClient();
@@ -523,7 +1918,8 @@ test('image preset tiers preserve the localized custom row and its size controls
   trigger(seat()).props.onClick();
   button(seat(), '图像').props.onClick();
   const imageSettings = seat();
-  for (const label of ['模型', '质量', '尺寸', '提示词优化']) assert.ok(button(imageSettings, label));
+  for (const label of ['模型', '尺寸', '提示词优化']) assert.ok(button(imageSettings, label));
+  assert.doesNotMatch(text(imageSettings), /质量/);
   assert.equal(list(imageSettings, (node) => node.props.role === 'searchbox').length, 0);
   button(seat(), '尺寸').props.onClick();
   const size = seat();

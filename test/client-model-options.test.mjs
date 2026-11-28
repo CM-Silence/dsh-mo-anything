@@ -969,13 +969,44 @@ async function saveAndPosted(harness) {
   return JSON.parse(posted[posted.length - 1].body).config;
 }
 
-test('预设来源没有模型选项：中转站与自定义提供商有，且默认不锁', async () => {
-  // 预设已经把输入与返回定死了，模型行的箭头还在但禁用（不是删掉——列表里有的行有、
-  // 有的没有，看着像漏渲染）。
+test('预设可分别解锁模型的输入和输出并保存，自配模型默认解锁', async () => {
   const preset = await openEditor(PRESET_CONFIG);
-  const presetToggle = optionsToggle(preset.harness.renderRoot());
-  assert.ok(presetToggle, '预设来源：箭头照旧渲染');
-  assert.equal(presetToggle.props.disabled, true, '预设来源：只是禁用');
+  const harness = preset.harness;
+  const beforeToggle = optionsToggle(harness.renderRoot());
+  assert.equal(beforeToggle.props['data-mo-image-model-options'], 'available');
+  assert.notEqual(beforeToggle.props.disabled, true);
+  let panel = openModelPanel(harness);
+  const lock = (tree) => findAll(tree, (node) => node.type === 'button'
+    && node.props['data-mo-image-params-lock'] !== undefined)[0];
+  const output = (tree) => findAll(tree, (node) => node.type === 'select'
+    && node.props['data-mo-image-output-preset'] === 'generate')[0];
+  assert.equal(lock(panel).props['aria-pressed'], 'true');
+  assert.equal(paramInput(panel, 'size').props.disabled, true);
+  assert.equal(output(panel).props.disabled, true);
+  lock(panel).props.onClick(fakeEvent());
+  panel = harness.renderRoot();
+  assert.equal(lock(panel).props['aria-pressed'], 'false');
+  assert.equal(paramInput(panel, 'size').props.disabled, false);
+  assert.equal(output(panel).props.disabled, true);
+  paramInput(panel, 'size').props.onChange({ target: { value: 'my_size' } });
+  panel = harness.renderRoot();
+  paramLock(panel, 'operations').props.onClick(fakeEvent());
+  panel = harness.renderRoot();
+  assert.equal(output(panel).props.disabled, false);
+  output(panel).props.onChange({ target: { value: 'binary' } });
+  const config = normalizeConfig(await saveAndPosted(harness));
+  const entry = config.providers.find((provider) => provider.id === 'pa').modelOptions['gpt-image-2.5-flare'];
+  assert.equal(entry.size.field, 'my_size');
+  assert.equal(entry.operations.generate.output, 'binary');
+  assert.deepEqual(entry.locked, {
+    size: false, quality: false, prompt: false, negative: false, model: false, n: false, image: false, operations: false
+  });
+  const reopened = await openEditor(config);
+  panel = openModelPanel(reopened.harness);
+  assert.equal(paramInput(panel, 'size').props.value, 'my_size');
+  assert.equal(output(panel).props.value, 'binary');
+  assert.equal(lock(panel).props['aria-pressed'], 'false');
+  assert.equal(paramLock(panel, 'operations').props['aria-pressed'], 'false');
 
   // adapter 为空的中转站是最常见的一档：以前按 adapter 判会把它一起锁死，现在看 presetId。
   const relay = await openEditor(RELAY_CONFIG);
@@ -991,14 +1022,13 @@ test('预设来源没有模型选项：中转站与自定义提供商有，且�
   assert.notEqual(paramInput(customPanel, 'image').props.disabled, true);
 });
 
-test('锁状态只存与默认不同的键：预设上锁、自配解锁、ComfyUI 的输入键不锁', () => {
+test('锁状态只存与默认不同的键：云端和 ComfyUI 预设上锁，自配解锁', () => {
   const { api } = createHarness({ config: PRESET_CONFIG });
   // 跨 vm 边界的对象走一趟 JSON：deepEqual 会比对原型，vm 里的 Object 与本进程不是同一个。
   const plain = (value) => JSON.parse(JSON.stringify(value));
   const preset = { presetId: 'openai', adapter: 'openai-images' };
   const relay = { adapter: '' };
   const custom = { adapter: 'custom' };
-  // ComfyUI 的参数是用户自己接到工作流上的：输入键不锁，但返回格式仍是协议定的，照锁。
   const comfy = { presetId: 'comfyui', adapter: 'comfyui' };
 
   const customEntry = {};
@@ -1018,36 +1048,22 @@ test('锁状态只存与默认不同的键：预设上锁、自配解锁、Comfy
       size: false, quality: false, prompt: false, negative: false, model: false, n: false, image: false, operations: false
     });
   }
-  assert.deepEqual(plain(api.__test.lockedMapOf({}, comfy)), {
-    size: false, quality: false, prompt: false, negative: false, model: false, n: false, image: false, operations: true
-  }, 'ComfyUI：输入参数不锁，输出设置照预设来源锁');
+  assert.deepEqual(plain(api.__test.lockedMapOf({}, comfy)), plain(api.__test.lockedMapOf({}, preset)));
   // 老配置没有 presetId：按自配处理（放宽），一升级不该发现改不了尺寸。
   assert.equal(plain(api.__test.lockedMapOf({}, {})).size, false);
 });
 
-test('本地部署三条（ComfyUI / A1111 / SwarmUI）默认不锁输入键，OpenAI 兼容的 sd-server 仍锁', () => {
+test('六个本地预设的模型输入与输出锁默认全开', () => {
   const { api } = createHarness({ config: PRESET_CONFIG });
-  const unlockedInputs = {
-    size: false, quality: false, prompt: false, negative: false, model: false, n: false, image: false
+  const presetIds = {
+    comfyui: 'comfyui', a1111: 'a1111', swarmui: 'swarmui',
+    'sd-server': 'openai-images', localai: 'openai-images', 'openai-gateway': 'openai-images'
   };
-  // 参数清单由部署端决定（装了哪个 sampler、模型目录里有哪几个 checkpoint、工作流接了什么），
-  // 预设给不了映射：锁住这些键等于让这个模型配不下去。返回格式仍是协议定的，三种都照锁。
-  for (const adapter of ['comfyui', 'a1111', 'swarmui']) {
-    assert.deepEqual(plainValue(api.__test.lockDefaultsFor({ presetId: adapter, adapter })),
-      { ...unlockedInputs, operations: true },
-      adapter + '：输入键默认不锁，返回格式仍按预设来源锁');
+  for (const [presetId, adapter] of Object.entries(presetIds)) {
+    assert.deepEqual(plainValue(api.__test.lockDefaultsFor({ presetId, adapter })), {
+      size: true, quality: true, prompt: true, negative: true, model: true, n: true, image: true, operations: true
+    }, presetId);
   }
-  // sd-server / localai / openai-gateway 走 OpenAI 兼容字段（adapter 是 openai-images）：
-  // 尺寸、质量、字段模板都有规则可写，和云端预设同一档，照旧全锁。
-  for (const presetId of ['sd-server', 'localai', 'openai-gateway']) {
-    const defaults = plainValue(api.__test.lockDefaultsFor({ presetId, adapter: 'openai-images' }));
-    for (const key of ['size', 'quality', 'prompt', 'negative', 'model', 'n', 'image', 'operations']) {
-      assert.equal(defaults[key], true, presetId + ' 的 ' + key + ' 仍锁');
-    }
-  }
-  // 协议 id 是配置里的字符串（可能是手写的）：大小写与空白不该决定锁不锁。
-  assert.deepEqual(plainValue(api.__test.lockDefaultsFor({ presetId: 'a1111', adapter: ' A1111 ' })),
-    { ...unlockedInputs, operations: true });
 });
 
 /** 本地部署预设：presetId 在，但参数由部署端决定。 */
@@ -1063,29 +1079,22 @@ function localPresetConfig(presetId, adapter, baseUrl) {
   };
 }
 
-test('A1111 / SwarmUI 的输入键可改，sd-server 只提供默认锁定的输出设置', async () => {
-  // A1111 的模型面板只有参数表（尺寸 / 采样器全走 sdapi 参数），锁在表标题那一行。
-  const a1111 = await openEditor(localPresetConfig('a1111', 'a1111', 'http://127.0.0.1:7860'));
-  const a1111Panel = openModelPanel(a1111.harness);
-  assert.ok(paramBox(a1111Panel, 'common'), 'A1111 的参数表在');
-  assert.equal(paramLock(a1111Panel, 'prompt').props['aria-pressed'], 'false', 'A1111 的参数表默认不锁');
-  assert.notEqual(paramCell(commonRows(a1111Panel)[0], 'name').props.disabled, true, 'A1111 的参数行能直接改');
-
-  // SwarmUI 走模型选项面板：尺寸方框的锁也默认松着。
-  const swarm = await openEditor(localPresetConfig('swarmui', 'swarmui', 'http://127.0.0.1:7801'));
-  const swarmPanel = openModelPanel(swarm.harness);
-  assert.equal(paramLock(swarmPanel, 'size').props['aria-pressed'], 'false', 'SwarmUI 的尺寸不锁');
-  const sizeMode = findAll(swarmPanel, (node) => node.type === 'select'
-    && node.props['data-param-key'] === 'size')[0];
-  assert.notEqual(sizeMode.props.disabled, true, 'SwarmUI 的尺寸控件能直接改');
-
-  // sd-server 的输入沿用 OpenAI 兼容字段。模型可覆盖部署端返回格式。
-  const sd = await openEditor(localPresetConfig('sd-server', 'openai-images', 'http://127.0.0.1:8080/v1'));
-  const sdPanel = openModelPanel(sd.harness);
-  assert.equal(findAll(sdPanel, (node) => node.props['data-mo-image-input-settings'] !== undefined).length, 0);
-  const output = findAll(sdPanel, (node) => node.props['data-mo-image-output-settings'] !== undefined)[0];
-  assert.ok(output);
-  assert.equal(paramLock(output, 'operations').props['aria-pressed'], 'true');
+test('A1111、SwarmUI 与兼容协议的本地预设均提供锁定的输入和输出', async () => {
+  const cases = [
+    { id: 'a1111', adapter: 'a1111', url: 'http://127.0.0.1:7860', inputLock: 'prompt' },
+    { id: 'swarmui', adapter: 'swarmui', url: 'http://127.0.0.1:7801', inputLock: 'size' },
+    { id: 'sd-server', adapter: 'openai-images', url: 'http://127.0.0.1:8080/v1', inputLock: 'size' }
+  ];
+  for (const { id, adapter, url, inputLock } of cases) {
+    const { harness } = await openEditor(localPresetConfig(id, adapter, url));
+    const panel = openModelPanel(harness);
+    const input = settingsSection(panel, 'data-mo-image-input-settings');
+    const output = settingsSection(panel, 'data-mo-image-output-settings');
+    assert.ok(input, id);
+    assert.ok(output, id);
+    assert.equal(paramLock(input, inputLock).props['aria-pressed'], 'true', id);
+    assert.equal(paramLock(output, 'operations').props['aria-pressed'], 'true', id);
+  }
 });
 
 test('一键配置把命中的尺寸与字段写进去，并把整块输入设置锁上', async () => {
@@ -1272,6 +1281,14 @@ test('整块锁：一键全锁 / 一键全解，都走标题行那一把锁', as
   let opened = openModelPanel(harness);
   const masterLock = () => findAll(opened, (node) => node.type === 'button'
     && node.props['data-mo-image-params-lock'] !== undefined)[0];
+  const single = () => findButton(opened, (node) => textOf(node).join('') === 'Configure');
+  const bulk = () => findButton(opened, (node) => textOf(node).join('') === 'Configure every model');
+  assert.equal(single().props.disabled, true, '输入整块锁定时禁用单模型配置');
+  assert.equal(bulk().props.disabled, true, '所有模型输入都锁定时禁用批量配置');
+  const count = harness.fetchCalls.filter((call) => call.url.includes('/detect-model-rule')).length;
+  await single().props.onClick(fakeEvent());
+  await bulk().props.onClick(fakeEvent());
+  assert.equal(harness.fetchCalls.filter((call) => call.url.includes('/detect-model-rule')).length, count);
   assert.ok(masterLock(), '「输入设置」标题行上有整块锁');
   assert.equal(masterLock().props['aria-pressed'], 'true', '这四个键都锁着 → 显示已上锁');
   masterLock().props.onClick(fakeEvent());
@@ -1281,6 +1298,8 @@ test('整块锁：一键全锁 / 一键全解，都走标题行那一把锁', as
     assert.notEqual(paramInput(opened, key).props.disabled, true, key + ' 应该已解锁');
   }
   assert.equal(masterLock().props['aria-pressed'], 'false', '全解开之后显示未上锁');
+  assert.equal(single().props.disabled, false);
+  assert.equal(bulk().props.disabled, false);
 
   // 再点一次：全部锁回去。
   masterLock().props.onClick(fakeEvent());
@@ -1302,6 +1321,7 @@ test('「输入设置」里的「一键配置」只配这一个模型，并把�
   opened = harness.renderRoot();
   const asked = harness.fetchCalls.filter((call) => call.url.includes('/detect-model-rule'));
   assert.deepEqual(JSON.parse(asked[asked.length - 1].body).models, ['Qwen/Qwen-Image'], '只问这一个模型');
+  assert.equal(findButton(opened, (node) => textOf(node).join('') === 'Configure').props.disabled, true);
   // 配好的模型整块输入设置锁上：锁图标变成「已上锁」，框里的控件随之禁用。
   assert.equal(findAll(opened, (node) => node.props && node.props['data-mo-image-params-lock'] !== undefined)[0]
     .props['aria-pressed'], 'true', '配完显示已上锁');
@@ -1327,11 +1347,36 @@ test('手填的输入框收在默认折叠的「输入设置」里', async () =>
   }
 });
 
-test('「一键配置所有模型」在中转站与自定义提供商上出现，预设来源不出现', async () => {
-  const hasBulk = (tree) => Boolean(findButton(tree, (node) => /Configure every model/i.test(textOf(node).join(''))));
-  assert.ok(hasBulk((await openEditor(RELAY_CONFIG)).tree), 'adapter 为空的中转站最需要一键配置');
-  assert.ok(hasBulk((await openEditor(CUSTOM_RELAY_CONFIG)).tree), '自定义协议也要有');
-  assert.ok(!hasBulk((await openEditor(PRESET_CONFIG)).tree), '预设来源开箱即用，不出现');
+test('云端与兼容本地预设显示批量配置，所有输入锁定时禁用', async () => {
+  const bulk = (tree) => findButton(tree, (node) => textOf(node).join('') === 'Configure every model');
+  for (const config of [RELAY_CONFIG, CUSTOM_RELAY_CONFIG]) {
+    assert.equal(bulk((await openEditor(config)).tree).props.disabled, false);
+  }
+  for (const config of [PRESET_CONFIG, localPresetConfig('localai', 'openai-images', 'http://127.0.0.1:8080/v1')]) {
+    const { harness } = await openEditor(config);
+    const input = openModelPanel(harness);
+    assert.equal(bulk(input).props.disabled, true);
+    assert.equal(findButton(input, (node) => textOf(node).join('') === 'Configure').props.disabled, true);
+    const masterLock = findAll(input, (node) => node.type === 'button' && 'data-mo-image-params-lock' in node.props)[0];
+    masterLock.props.onClick(fakeEvent());
+    assert.equal(bulk(harness.renderRoot()).props.disabled, false);
+  }
+});
+
+test('预设批量配置只请求有未锁输入的模型', async () => {
+  const model = 'Qwen/Qwen-Image';
+  const provider = { ...PRESET_CONFIG.providers[0], models: ['fully-locked', model],
+    modelOptions: { [model]: { locked: { size: false } } } };
+  const config = { ...PRESET_CONFIG, providers: [provider], active: { providerId: provider.id, model } };
+  const { harness } = await openEditor(config, { detect: DETECTED_QWEN });
+  const opened = await configureAll(harness);
+  const asked = harness.fetchCalls.filter((call) => call.url.includes('/detect-model-rule'));
+  assert.equal(asked.length, 1);
+  assert.deepEqual(JSON.parse(asked[0].body).models, [model]);
+  assert.equal(findButton(opened, (node) => textOf(node).join('') === 'Configure every model').props.disabled, true);
+  const saved = (await saveAndPosted(harness)).providers[0].modelOptions;
+  assert.equal(saved[model].size.field, 'image_size');
+  assert.equal(saved['fully-locked'], undefined);
 });
 
 test('选预设就记 presetId（来源），手改 API 地址不动它', async () => {
@@ -1479,14 +1524,14 @@ test('采纳模型时直接使用完整快照，只检测缺少快照的模型',
   await new Promise((resolve) => setImmediate(resolve));
   let tree = harness.renderRoot();
   // 已配置过的模型默认勾上、新模型默认不勾：勾上 flux-1-dev 再采纳。
-  // 候选是一个 li，外面还套着提供商那一行的 li，所以按文本「恰好等于模型 id」找最里面那个。
+  // 候选是一个 li，按显示名找到对应的勾选项。
   const candidate = findAll(tree, (node) => node.type === 'li'
-    && textOf(node).join('').trim() === 'flux-1-dev')[0];
+    && textOf(node).join('').trim() === 'FLUX 1 Dev')[0];
   assert.ok(candidate, 'expected the new model in the candidate list');
   const checkbox = findAll(candidate, (node) => node.type === 'input' && node.props.type === 'checkbox')[0];
   assert.ok(checkbox, 'expected a candidate checkbox');
   checkbox.props.onChange();
-  const unknown = findAll(tree, (node) => node.type === 'li' && textOf(node).join('').trim() === 'mystery-image')[0];
+  const unknown = findAll(tree, (node) => node.type === 'li' && textOf(node).join('').trim() === 'Mystery Image')[0];
   findAll(unknown, (node) => node.type === 'input' && node.props.type === 'checkbox')[0].props.onChange();
   tree = harness.renderRoot();
   const adopt = findButton(tree, (node) => /Update list/i.test(textOf(node).join('')));
@@ -2793,7 +2838,6 @@ test('上锁时框里的输入全部禁用', async () => {
   ];
   for (const [mode, extra, least] of cases) {
     const config = sizedConfig(mode, extra);
-    // 手动上锁：预设来源没有模型选项了，锁态只能这么构造（见 lockKeysFor）。
     lockKeysFor(config, ['size']);
     const { harness } = await openEditor(config);
     const opened = openModelPanel(harness);
@@ -3191,6 +3235,23 @@ test('默认勾上来自宿主声明：有模板就勾着，且不写一条多�
   assert.equal(entry && entry.fields, undefined, '什么都没动就不该多出一条覆盖');
 });
 
+test('预设首次改参考图字段名时保留 multipart 或按序号发送的形状', async () => {
+  const provider = PRESET_CONFIG.providers[0];
+  const model = provider.models[0];
+  for (const [inherited, renamed] of [
+    [{ multipart: 'images[]' }, { multipart: 'references[]' }],
+    [{ numbered: 'input_image', as: 'dataUrl' }, { numbered: 'references', as: 'dataUrl' }]
+  ]) {
+    const capabilities = [{ providerId: provider.id, models: [{ model, image: inherited }] }];
+    const { harness } = await openEditor(PRESET_CONFIG, { capabilities });
+    const panel = openModelPanel(harness);
+    paramLock(panel, 'image').props.onClick(fakeEvent());
+    typeFieldName(harness, 'references');
+    const saved = (await saveAndPosted(harness)).providers[0];
+    assert.deepEqual(saved.modelOptions[model].fields.image, renamed);
+  }
+});
+
 test('取消勾选后再勾回来：回到继承宿主声明的状态，不再凭空造模板', async () => {
   const { harness } = await openEditor(imageConfig(), {
     capabilities: imageCapability({ multipart: 'image[]' })
@@ -3333,7 +3394,7 @@ test('老配置读回来能显示成对应策略（只有 path / 只有 multipar
 
 test('上锁时参考图方框里的控件全部禁用', async () => {
   const config = imageConfig({ image: { path: 'image', as: 'dataUrl' } });
-  // 手动上锁：预设来源没有模型选项了，锁态只能这么构造（见 lockKeysFor）。
+  // 在夹具中声明锁态。
   lockKeysFor(config, ['image']);
   const { harness } = await openEditor(config);
   const opened = openModelPanel(harness);
@@ -3662,7 +3723,7 @@ test('上锁时质量方框里的控件全部禁用', async () => {
     field: 'quality',
     options: [{ label: 'High', value: 'high', default: true }]
   });
-  // 手动上锁：预设来源没有模型选项了，锁态只能这么构造（见 lockKeysFor）。
+  // 在夹具中声明锁态。
   lockKeysFor(config, ['quality']);
   const { harness } = await openEditor(config);
   const opened = openModelPanel(harness);
@@ -3692,10 +3753,7 @@ test('老形状的质量覆盖（字符串挡位 + 顶层 default）在面板里
 
 /* ───────────── workflow 类适配器（ComfyUI / A1111）：输入设置折叠区 ───────────── */
 
-/**
- * 预设来源的两条本地部署：presetId 在，但参数归部署端——输入键默认不锁、返回格式照锁
- * （见 lockDefaultsFor）。拿它们当夹具，「默认未上锁」才不是「碰巧没有 presetId」。
- */
+/** 工作流型本地预设也沿用默认输入锁。 */
 const COMFY_PRESET_CONFIG = {
   providers: [{ ...CONFIG.providers[0], presetId: 'comfyui' }],
   active: CONFIG.active,
@@ -3743,11 +3801,11 @@ test('ComfyUI / A1111 的输入内容也收进「输入设置」：标题行与�
       { display: 'flex', alignItems: 'center', gap: 6, flex: 'none' },
       item.label + '：操作区同一份样式');
 
-    // 右端只有一把锁（默认未上），没有「自动检测」：workflow 参数不来自规则表。
+    // 工作流参数由部署决定，标题右端只有一把锁。
     const actions = findAll(row.children[1], (node) => node.type === 'button');
     assert.equal(actions.length, 1, item.label + '：右端只放一个控件');
     assert.equal(actions[0].props['data-lock-key'], 'prompt', item.label + '：锁复用「常规」参数表的键');
-    assert.equal(actions[0].props['aria-pressed'], 'false', item.label + '：默认未上锁');
+    assert.equal(actions[0].props['aria-pressed'], 'true', item.label + '：默认上锁');
     assert.equal(textOf(row.children[1]).join(''), '', item.label + '：右端是图标，没有按钮文案');
     assert.doesNotMatch(textOf(input).join(' '), /Auto-detect/, item.label + '：输入设置里没有自动检测');
 
@@ -3759,7 +3817,7 @@ test('ComfyUI / A1111 的输入内容也收进「输入设置」：标题行与�
     const textareas = findAll(input, (node) => node.type === 'textarea');
     if (item.workflow) {
       assert.equal(textareas.length, 1, 'ComfyUI：工作流编辑器在 details 里');
-      assert.notEqual(textareas[0].props.disabled, true, 'ComfyUI：工作流编辑器仍可编辑');
+      assert.equal(textareas[0].props.disabled, true, 'ComfyUI：工作流编辑器默认锁定');
       // 顺序：工作流编辑器在前、解析出的参数表在后。
       const inside = findAll(input, () => true);
       const table = findAll(input, (node) => node.props && node.props['data-param-table'] === 'common')[0];
@@ -3846,24 +3904,53 @@ test('输入设置与输出设置是 .modelRow 同一层的兄弟节点：同一
   }
 });
 
-test('workflow 适配器的输入设置锁默认未上：预设来源也能直接改，点锁才锁住参数表', async () => {
+test('本地预设输入标题与参数表共用可解锁的状态', async () => {
   const { harness } = await openEditor(A1111_PRESET_CONFIG);
-  let opened = openModelPanel(harness);
-  let input = settingsSection(opened, 'data-mo-image-input-settings');
-  assert.equal(lockWithKey(settingsRow(input), 'prompt').props['aria-pressed'], 'false',
-    '标题行的锁默认未上');
-  assert.equal(lockWithKey(commonBox(input), 'prompt').props['aria-pressed'], 'false',
-    '「常规」方框的锁是同一个键，也是未上');
-  const nameInput = () => findAll(input, (node) => node.props
-    && node.props['data-param-field'] === 'name')[0];
-  assert.notEqual(nameInput().props.disabled, true, '没上锁：参数表直接能改');
+  const inputOf = (tree) => settingsSection(tree, 'data-mo-image-input-settings');
+  let input = inputOf(openModelPanel(harness));
+  const headerLock = () => lockWithKey(settingsRow(input), 'prompt');
+  const nameInput = () => findAll(input, (node) => node.props['data-param-field'] === 'name')[0];
+  assert.equal(headerLock().props['aria-pressed'], 'true');
+  assert.equal(lockWithKey(commonBox(input), 'prompt').props['aria-pressed'], 'true');
+  assert.equal(nameInput().props.disabled, true);
+  headerLock().props.onClick(fakeEvent());
+  input = inputOf(harness.renderRoot());
+  assert.equal(headerLock().props['aria-pressed'], 'false');
+  assert.equal(lockWithKey(commonBox(input), 'prompt').props['aria-pressed'], 'false');
+  assert.equal(nameInput().props.disabled, false);
+});
 
-  // 点标题行的锁：和点「常规」方框的锁是同一个状态（同一个键、同一套落盘）。
-  lockWithKey(settingsRow(input), 'prompt').props.onClick({ preventDefault() {}, stopPropagation() {} });
-  opened = harness.renderRoot();
-  input = settingsSection(opened, 'data-mo-image-input-settings');
-  assert.equal(lockWithKey(settingsRow(input), 'prompt').props['aria-pressed'], 'true', '点了就锁上');
-  assert.equal(nameInput().props.disabled, true, '上锁后参数表禁用');
+test('解锁 ComfyUI 输入并清空工作流时保留锁状态和输出覆盖', async () => {
+  const model = COMFY_PRESET_CONFIG.active.model;
+  const operations = { generate: { output: 'binary' } };
+  const config = {
+    ...COMFY_PRESET_CONFIG,
+    providers: [{ ...COMFY_PRESET_CONFIG.providers[0], modelOptions: { [model]: {
+      workflow: '{"1":{"class_type":"SaveImage","inputs":{}}}',
+      mapping: { prompt: { node: '1', input: 'text' } },
+      params: [{ name: 'steps', node: '1', input: 'steps', type: 'number', default: '20' }],
+      expose: { steps: true },
+      locked: { operations: false },
+      operations
+    } } }]
+  };
+  const { harness } = await openEditor(config);
+  const inputOf = (tree) => settingsSection(tree, 'data-mo-image-input-settings');
+  let input = inputOf(openModelPanel(harness));
+  const textarea = () => findAll(input, (node) => node.props['data-param-workflow'] === 'input')[0];
+  const sample = () => findAll(input, (node) => node.props['data-param-workflow-action'] === 'sample')[0];
+  const parse = () => findButton(input, (node) => /Parse workflow/i.test(textOf(node).join('')));
+  assert.equal(textarea().props.disabled, true);
+  assert.equal(sample().props.disabled, true);
+  assert.equal(parse().props.disabled, true);
+  lockWithKey(settingsRow(input), 'prompt').props.onClick(fakeEvent());
+  input = inputOf(harness.renderRoot());
+  assert.equal(textarea().props.disabled, false);
+  assert.equal(sample().props.disabled, false);
+  assert.equal(parse().props.disabled, false);
+  textarea().props.onChange({ target: { value: '' } });
+  const { modelOptions } = (await saveAndPosted(harness)).providers[0];
+  assert.deepEqual(modelOptions[model], { operations, locked: { operations: false, prompt: false, negative: false, model: false, n: false } });
 });
 
 test('ComfyUI 解析出的参数行也收在「输入设置」里，工作流编辑器照旧可编辑并能保存', async () => {

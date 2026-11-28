@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateMedia, MEDIA_PRESETS } from '../lib/media-providers.js';
+import { generateMedia, listMediaModels, MEDIA_PRESETS } from '../lib/media-providers.js';
 import { mediaModelOptions } from '../lib/media-config.js';
 
 function mockedProvider(providerId, responses, args = {}) {
@@ -41,6 +41,55 @@ test('the Chinese catalog presets expose models, options and bearer auth', () =>
   }
 });
 
+test('Chinese video providers apply keyframe and reference roles without changing the selected model', async () => {
+  const frames = ['first', 'last'].map((label) => ({ contentType: 'image/png', buffer: Buffer.from(label) }));
+  const [first, last] = frames.map(({ buffer }) => `data:image/png;base64,${buffer.toString('base64')}`);
+  const url = 'https://cdn.test/clip.mp4';
+
+  const flash = mockedProvider('zhipu-video', [Response.json({ id: 'z' }),
+    Response.json({ task_status: 'SUCCESS', video_result: [{ url }] }), video()], { model: 'cogvideox-flash', images: [frames[0]] });
+  await flash.result;
+  assert.equal(flash.calls[0].body.model, 'cogvideox-flash');
+  assert.equal(flash.calls[0].body.image_url, first);
+  assert.equal(flash.calls[0].body.duration, undefined);
+  await assert.rejects(mockedProvider('zhipu-video', [], { model: 'cogvideox-flash', images: frames }).result, /不支持此图片用途或数量/);
+  await assert.rejects(mockedProvider('dashscope-video', [], { images: frames }).result, /不支持图生视频/);
+
+  const ark = mockedProvider('seedance-ark', [Response.json({ id: 'ark' }),
+    Response.json({ status: 'succeeded', content: { video_url: url } }), video()], {
+    images: frames, imageMode: 'first_last_frames', options: { ratio: '9:16' }
+  });
+  await ark.result;
+  assert.equal(ark.calls[0].body.ratio, 'adaptive');
+  assert.deepEqual(ark.calls[0].body.content.slice(1), [
+    { type: 'image_url', role: 'first_frame', image_url: { url: first } },
+    { type: 'image_url', role: 'last_frame', image_url: { url: last } }
+  ]);
+
+  const klingResponses = () => [Response.json({ code: 0, data: { id: 'k' } }),
+    Response.json({ data: [{ status: 'succeeded', outputs: [{ type: 'video', url }] }] }), video()];
+  const kling = mockedProvider('kling', klingResponses(), { images: frames, imageMode: 'reference' });
+  await kling.result;
+  assert.match(kling.calls[0].url, /\/omni-video\/kling-4\.0$/);
+  assert.deepEqual(kling.calls[0].body.contents.slice(1), frames.map(({ buffer }, index) => ({
+    type: 'refer_image', id: `Image${index + 1}`, url: buffer.toString('base64')
+  })));
+  await assert.rejects(mockedProvider('kling', [], { model: 'kling-2.6', images: frames }).result, /需要 1080p/);
+  const olderKling = mockedProvider('kling', klingResponses(), { model: 'kling-2.6', images: frames, options: { resolution: '1080p' } });
+  await olderKling.result;
+  assert.match(olderKling.calls[0].url, /\/image-to-video\/kling-2\.6$/);
+  assert.equal(olderKling.calls[0].body.contents[2].type, 'last_frame');
+  assert.equal(olderKling.calls[0].body.settings.aspect_ratio, undefined);
+
+  const hailuo = mockedProvider('minimax-video-fast', [Response.json({ task_id: 'h3' }),
+    Response.json({ task: { status: 'succeeded', content: { url } } }), video()], { model: 'MiniMax-H3-Lite', images: frames });
+  await hailuo.result;
+  assert.deepEqual(hailuo.calls[0].body.content.slice(1), [first, last].map((url) => ({
+    type: 'image_url', role: 'reference_image', image_url: { url }
+  })));
+  assert.equal(hailuo.calls[0].body.ratio, '16:9');
+});
+
 test('Volcengine Ark Seedance submits text content, polls the task and downloads the video', async () => {
   const run = mockedProvider('seedance-ark', [
     Response.json({ id: 'cgt-1' }),
@@ -61,6 +110,25 @@ test('Volcengine Ark Seedance submits text content, polls the task and downloads
     'https://ark.cn-beijing.volces.com/api/v3/contents/generations/tasks/cgt-1'
   ]);
   assert.equal(run.calls[3].url, 'https://ark.test/out.mp4');
+});
+
+test('Ark Seedance reports the 404 stage and recognized error code without disclosing upstream details', async () => {
+  const rejected = mockedProvider('seedance-ark', [Response.json({
+    error: { code: 'ModelNotOpen', message: 'upstream text containing test-secret' }
+  }, { status: 404 })]);
+  await assert.rejects(rejected.result, (error) => {
+    assert.match(error.message, /任务提交失败.*HTTP 404.*ModelNotOpen/);
+    assert.doesNotMatch(error.message, /test-secret/);
+    return true;
+  });
+  assert.equal(rejected.calls.length, 1);
+
+  const missingTask = mockedProvider('seedance-ark', [
+    Response.json({ id: 'cgt-1' }),
+    new Response('<html>404</html>', { status: 404 })
+  ]);
+  await assert.rejects(missingTask.result, /任务查询失败.*HTTP 404.*任务 ID/);
+  assert.equal(missingTask.calls.length, 2);
 });
 
 test('Ark Seedance 2.0 uses its own duration range without changing 2.5 defaults', async () => {
@@ -99,6 +167,7 @@ test('Kling reports a failed task instead of downloading the watermark asset', a
     Response.json({ code: 0, data: [{ id: 'k-2', status: 'failed' }] })
   ]);
   await assert.rejects(run.result, /job failed \(failed\)/);
+  assert.deepEqual(run.calls[0].body.settings, { aspect_ratio: '16:9', duration: 5, resolution: '720p' });
 });
 
 test('BigModel CogVideoX polls the async result and reads video_result', async () => {
@@ -259,12 +328,16 @@ test('Doubao V3 reports the failure code carried inside the stream', async () =>
   await assert.rejects(run.result, /Doubao speech failed \(code 40402003\)/);
 });
 
-test('Doubao V3 uses the saved Ogg extension and rejects truncated streams', async () => {
+test('Doubao V3 uses the Ogg sample rate and extension and rejects truncated streams', async () => {
   const sse = 'data: ' + JSON.stringify({ code: 0, data: Buffer.from('ogg bytes').toString('base64') }) + '\n';
   const ogg = mockedProvider('doubao-tts-v3', [new Response(sse + 'data: {"code":20000000}\n')],
     { options: { format: 'ogg_opus' } });
   assert.equal((await ogg.result).extension, 'ogg');
   assert.equal(ogg.calls[0].body.req_params.audio_params.format, 'ogg_opus');
+  assert.equal(ogg.calls[0].body.req_params.audio_params.sample_rate, 48000);
+  const invalid = mockedProvider('doubao-tts-v3', [], { options: { format: 'ogg_opus', sampleRate: 24000 } });
+  await assert.rejects(invalid.result, /Ogg Opus requires a sample rate of 48000 Hz/);
+  assert.equal(invalid.calls.length, 0);
   const interrupted = mockedProvider('doubao-tts-v3', [new Response(sse)]);
   await assert.rejects(interrupted.result, /ended before completion/);
 });
@@ -308,4 +381,200 @@ test('iFlytek long text surfaces a failed task', async () => {
   await assert.rejects(run.result, /Media provider job failed \(4\)/);
   assert.deepEqual(run.calls.map((call) => new URL(call.url).pathname),
     ['/proxy/v1/private/dts_create', '/proxy/v1/private/dts_query']);
+});
+
+test('Bailian workspace audio routes Fun-Music and scene audio through one connection', async () => {
+  const providerId = 'bailian-music';
+  assert.deepEqual(MEDIA_PRESETS[providerId].catalogModels, ['fun-music-v1', 'fun-music-preview', 'qwen-audio-3.1-tts-next']);
+  assert.equal(mediaModelOptions({ protocol: providerId }, 'fun-music-preview').optionSpec.gender, undefined);
+  const baseUrl = 'https://workspace.cn-beijing.maas.aliyuncs.com/api/v1';
+  const output = () => Response.json({ output: { audio: { url: 'https://storage.test/audio.wav' } } });
+  const music = mockedProvider(providerId, [output(), audio('audio/wav')], {
+    baseUrl, model: 'fun-music-preview', options: { format: 'wav', instrumental: true }
+  });
+  assert.equal((await music.result).extension, 'wav');
+  assert.equal(music.calls[0].url, baseUrl + '/services/audio/music/generation');
+  assert.deepEqual(music.calls[0].body, {
+    model: 'fun-music-preview', input: { prompt: 'Test prompt', format: 'wav', is_instrumental: true }
+  });
+  assert.equal(music.calls[0].headers.Authorization, 'Bearer test-secret');
+  assert.deepEqual(music.calls[1].headers, {});
+  const scene = mockedProvider(providerId, [output(), audio('audio/wav')], {
+    baseUrl, model: 'qwen-audio-3.1-tts-next', options: { channels: 1 }
+  });
+  assert.equal((await scene.result).extension, 'wav');
+  assert.equal(scene.calls[0].url, baseUrl + '/services/audio/tts/SpeechSynthesizer');
+  assert.deepEqual(scene.calls[0].body.input, {
+    text_prompt: 'Test prompt', format: 'wav', sample_rate: 48000, channels: 1
+  });
+});
+
+test('Doubao audio V3 uses the saved speech connection for the Seed-Audio model', async () => {
+  const run = mockedProvider('doubao-tts-v3', [Response.json({ audio: 'YXVkaW8=' })], {
+    model: 'seed-audio-1.0', options: { format: 'ogg_opus' }
+  });
+  assert.equal((await run.result).extension, 'ogg');
+  assert.equal(run.calls[0].url, 'https://openspeech.bytedance.com/api/v3/tts/create');
+  assert.equal(run.calls[0].headers['X-Api-Key'], 'test-secret');
+  assert.deepEqual(run.calls[0].body, {
+    model: 'seed-audio-1.0', text_prompt: 'Test prompt', audio_config: { format: 'ogg_opus' }
+  });
+});
+
+test('Doubao music signs creation and polling and preserves the audio format for both models', async () => {
+  for (const { model, action, options, extension, bytes } of [
+    { model: 'doubao-music-song', action: 'GenSongForTime', options: { format: 'mp3' }, extension: 'mp3', bytes: 'audio' },
+    { model: 'doubao-music-bgm', action: 'GenBGM', options: { duration: 45, prepaid: true }, extension: 'wav', bytes: 'RIFF0000WAVE' }
+  ]) {
+    const run = mockedProvider('doubao-music', [
+      Response.json({ Code: 0, Result: { TaskID: 'music-1' } }),
+      Response.json({ Code: 0, Result: { Status: 1 } }),
+      Response.json({ Code: 0, Result: { Status: 2, SongDetail: { AudioUrl: 'https://storage.test/audio' } } }),
+      new Response(bytes, { headers: { 'Content-Type': 'application/octet-stream' } })
+    ], { model, options, credentials: { accessKeyId: 'test-ak' }, streamOutput: true });
+    const asset = await run.result;
+    assert.equal(asset.extension, extension);
+    assert.equal(await new Response(asset.stream).text(), bytes);
+    assert.deepEqual(run.calls.slice(0, 3).map((call) => new URL(call.url).searchParams.get('Action')), [action, 'QuerySong', 'QuerySong']);
+    assert.match(run.calls[0].headers.Authorization, /^HMAC-SHA256 Credential=test-ak\/\d{8}\/cn-beijing\/imagination\/request,/);
+    assert.match(run.calls[0].headers['X-Content-Sha256'], /^[0-9a-f]{64}$/);
+    assert.notEqual(run.calls[0].headers.Authorization, run.calls[1].headers.Authorization);
+    assert.deepEqual(run.calls[0].body, model === 'doubao-music-song'
+      ? { Prompt: 'Test prompt', ModelVersion: 'v5.0', VodFormat: 'mp3' }
+      : { Text: 'Test prompt', Version: 'v5.0', Duration: 45 });
+    assert.deepEqual(run.calls[3].headers, {});
+  }
+});
+
+test('TokenHub Mureka chooses the documented endpoint for each music mode', async () => {
+  for (const [options, action] of [[{}, 'easy-generation'], [{ lyrics: 'Sample lyrics' }, 'generation'],
+    [{ instrumental: true }, 'instrumental-generation']]) {
+    const run = mockedProvider('tencent-mureka', [
+      Response.json({ status: 'succeeded', choices: [{ url: 'https://storage.test/music.mp3' }] }), audio()
+    ], { options });
+    assert.equal((await run.result).extension, 'mp3');
+    assert.equal(run.calls[0].url, 'https://tokenhub.tencentmaas.com/v1/wand/mureka-music/' + action);
+    assert.deepEqual(run.calls[0].body, {
+      model: 'mureka-music-v9', prompt: 'Test prompt', n: 1, ...(options.lyrics && { lyrics: options.lyrics })
+    });
+  }
+});
+
+test('Tencent VOD uses TC3 for music and sound effects and rejects failed tasks', async () => {
+  const task = () => Response.json({ Response: { TaskId: 'vod-1' } });
+  const done = (details) => Response.json({ Response: { AigcAudioTask: { Status: 'FINISH', ...details } } });
+  const credentials = { secretId: 'test-id', subAppId: '123' };
+  const run = mockedProvider('tencent-vod-music', [
+    task(), done({ ErrCode: 0, Output: { AudioInfos: [{ FileUrl: 'https://storage.test/music.mp3' }] } }), audio()
+  ], { credentials, options: { lyrics: 'Sample lyrics' } });
+  assert.equal((await run.result).extension, 'mp3');
+  assert.equal(run.calls[0].url, 'https://vod.tencentcloudapi.com/');
+  assert.deepEqual(run.calls[0].body, {
+    ModelName: 'MiniMaxMusic', SceneType: 'music', Prompt: 'Test prompt', SubAppId: 123,
+    OutputConfig: { StorageMode: 'Temporary', OutputAudioFormat: 'mp3' },
+    AdditionalParameters: '{"lyrics":"Sample lyrics"}'
+  });
+  assert.equal(run.calls[0].headers['X-TC-Action'], 'CreateAigcAudioTask');
+  assert.equal(run.calls[1].headers['X-TC-Action'], 'DescribeTaskDetail');
+  assert.match(run.calls[1].headers.Authorization, /\/vod\/tc3_request/);
+  const failed = mockedProvider('tencent-vod-music', [
+    task(), done({ ErrCode: 70000, ErrCodeExt: 'ModelGenerateFailed' })
+  ], { model: 'Kling', credentials });
+  await assert.rejects(failed.result, /ModelGenerateFailed/);
+  assert.equal(failed.calls[0].body.SceneType, 'sfx');
+});
+
+test('Kling sound effects polls its audio endpoint and downloads the selected format', async () => {
+  const reply = (data) => Response.json({ code: 0, data });
+  const run = mockedProvider('kling-audio', [
+    reply({ task_id: 'sfx-1' }), reply({ task_status: 'processing' }),
+    reply({ task_status: 'succeed', task_result: { audios: [{ url_wav: 'https://storage.test/sfx.wav' }] } }), audio('audio/wav')
+  ], { options: { format: 'wav', duration: 3.5 } });
+  assert.equal((await run.result).extension, 'wav');
+  assert.equal(run.calls[0].url, 'https://api-singapore.klingai.com/v1/audio/text-to-audio');
+  assert.deepEqual(run.calls[0].body, { prompt: 'Test prompt', duration: 3.5 });
+  assert.equal(run.calls[1].url, run.calls[0].url + '/sfx-1');
+});
+
+test('Bailian and TokenHub model discovery keeps only models that use the active protocol', async () => {
+  const signal = AbortSignal.timeout(1000);
+  const pages = [
+    { total: 4, models: [{ model: 'qwen4-max' }, { model: 'fun-music-v1', name: 'Fun Music' }] },
+    { total: 4, models: [{ model: 'qwen-audio-3.1-tts-next' }, { model: 'qwen3-asr' }] }
+  ];
+  const bailian = await listMediaModels({
+    protocol: 'bailian-music', baseUrl: 'https://workspace.cn-beijing.maas.aliyuncs.com/api/v1', signal, apiKey: 'test-secret',
+    fetch: async (url) => {
+      const query = new URL(url).searchParams;
+      assert.equal(query.get('page_size'), '100');
+      return Response.json({ success: true, output: pages[Number(query.get('page_no')) - 1] });
+    }
+  });
+  assert.deepEqual(bailian.models, ['fun-music-v1', 'qwen-audio-3.1-tts-next']);
+  assert.equal(bailian.names['fun-music-v1'], 'Fun Music');
+  const provider = MEDIA_PRESETS['tencent-mureka'];
+  const tencent = await listMediaModels({
+    protocol: provider.id, baseUrl: provider.baseUrl, signal, apiKey: 'test-secret',
+    fetch: async (url) => {
+      assert.equal(url, 'https://tokenhub.tencentmaas.com/v1/models');
+      return Response.json({ data: [{ id: 'mureka-music-v9' }, { id: 'deepseek-v4' }, { id: 'minimax-music-3.0' }] });
+    }
+  });
+  assert.deepEqual(tencent.models, ['mureka-music-v9']);
+});
+
+test('model discovery uses output metadata and names to filter a mixed custom catalog', async () => {
+  const catalog = await listMediaModels({
+    protocol: 'custom-audio', baseUrl: 'https://gateway.test/v1', modelsPath: '/models', signal: AbortSignal.timeout(1000),
+    fetch: async () => Response.json({ data: [
+      { id: 'generic', output_modalities: ['audio'] }, { id: 'example-tts' }, { id: 'speech-recognition' },
+      { id: 'sora-2' }, { id: 'text-only', output_modalities: ['text'] }
+    ] })
+  });
+  assert.deepEqual(catalog.models, ['generic', 'example-tts']);
+  assert.deepEqual(catalog.allModels, ['generic', 'example-tts', 'speech-recognition', 'sora-2', 'text-only']);
+  assert.equal(catalog.filteredCount, 3);
+});
+
+test('ElevenLabs lists live speech models with its API key and leaves voice conversion out', async () => {
+  const catalog = await listMediaModels({
+    protocol: 'elevenlabs', baseUrl: MEDIA_PRESETS.elevenlabs.baseUrl, apiKey: 'test-secret',
+    signal: AbortSignal.timeout(1000),
+    fetch: async (url, init) => {
+      assert.equal(url, 'https://api.elevenlabs.io/v1/models');
+      assert.equal(new Headers(init.headers).get('xi-api-key'), 'test-secret');
+      return Response.json([
+        { model_id: 'eleven_new_tts', name: 'New speech', can_do_text_to_speech: true },
+        { model_id: 'eleven_sts_v2', can_do_text_to_speech: false, can_do_voice_conversion: true }
+      ]);
+    }
+  });
+  assert.deepEqual(catalog.models, ['eleven_new_tts']);
+  assert.deepEqual(catalog.allModels, catalog.models);
+  assert.equal(catalog.names.eleven_new_tts, 'New speech');
+});
+
+test('ElevenLabs model discovery stops locally without a key and normalizes official API roots', async () => {
+  const connection = { protocol: 'elevenlabs', baseUrl: 'https://api.elevenlabs.io', signal: AbortSignal.timeout(1000) };
+  await assert.rejects(listMediaModels({ ...connection, fetch: () => { assert.fail('Missing key must stop before fetch'); } }),
+    (error) => error.localized?.code === 'media.elevenLabsKeyRequired');
+  const catalog = await listMediaModels({
+    ...connection, baseUrl: 'https://api.eu.residency.elevenlabs.io/', apiKey: 'test-key',
+    fetch: async (url, init) => {
+      assert.equal(url, 'https://api.eu.residency.elevenlabs.io/v1/models');
+      assert.equal(new Headers(init.headers).get('xi-api-key'), 'test-key');
+      return Response.json([{ model_id: 'new-tts', can_do_text_to_speech: true }]);
+    }
+  });
+  assert.deepEqual(catalog.models, ['new-tts']);
+
+  await assert.rejects(listMediaModels({
+    ...connection, apiKey: 'test-key',
+    fetch: async () => Response.json({ detail: { code: 'workspace_not_found', message: 'private workspace name' } }, { status: 404 })
+  }), (error) => error.status === 404 && error.localized?.code === 'media.elevenLabsWorkspace'
+    && !error.message.includes('private workspace name'));
+  await assert.rejects(listMediaModels({
+    ...connection, apiKey: 'test-key',
+    fetch: async () => Response.json({ detail: { code: 'unauthorized' } }, { status: 401 })
+  }), (error) => error.status === 401 && error.localized?.code === 'media.elevenLabsKeyRejected');
 });

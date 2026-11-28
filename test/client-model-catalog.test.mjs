@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { adapterManifest } from '../lib/adapters.js';
 
 const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
 
@@ -211,7 +212,7 @@ function candidateRows(tree) {
   return findAll(tree, (node) => node.type === 'li' && hasClass(node, 'candidate')).map((row) => {
     const checkbox = findAll(row, (node) => node.type === 'input' && node.props.type === 'checkbox')[0];
     const idNode = findAll(row, (node) => hasClass(node, 'candidateId'))[0];
-    return { id: idNode ? textOf(idNode).join('') : '', checked: !!(checkbox && checkbox.props.checked), toggle: checkbox && checkbox.props.onChange };
+    return { name: idNode ? textOf(idNode).join('') : '', checked: !!(checkbox && checkbox.props.checked), toggle: checkbox && checkbox.props.onChange };
   });
 }
 
@@ -272,6 +273,30 @@ async function openProviderEditor(config, options = {}) {
   return { harness, tree };
 }
 
+test('a manually configured static protocol can choose adapter models without fetching', async () => {
+  const adapters = adapterManifest();
+  for (const [id, model] of [['bfl', 'flux-2-pro'], ['recraft', 'recraftv4_1'], ['ideogram', 'ideogram-4']]) {
+    const config = baseConfig();
+    Object.assign(config.providers[0], { adapter: id, protocol: id, baseUrl: 'https://gateway.test/v1' });
+
+    const { harness, tree } = await openProviderEditor(config, { adapters });
+    const chooseModels = findButton(tree, 'Get preset models');
+    assert.ok(chooseModels, id);
+    chooseModels.props.onClick();
+
+    const picker = harness.renderRoot();
+    const search = findAll(picker, (node) => node.type === 'input' && node.props.type === 'search')[0];
+    assert.ok(search, id);
+    search.props.onChange({ target: { value: model } });
+    const [candidate] = candidateRows(harness.renderRoot());
+    assert.ok(candidate, id);
+    candidate.toggle();
+    findButton(harness.renderRoot(), 'Update list').props.onClick();
+    assert.ok(modelRows(harness.renderRoot()).some((row) => row.id === model), id);
+    assert.equal(harness.fetchCalls.some((call) => call.url === '/api/mo-image/models'), false);
+  }
+});
+
 test('settings renders and loads providers in an older WebView without the host locale service', async () => {
   const harness = createHarness({ config: baseConfig(), legacyWebView: true });
   await settle();
@@ -321,12 +346,12 @@ test('the fetched model list pre-checks the models already in the catalog', asyn
   const tree = harness.renderRoot();
 
   assert.deepEqual(
-    candidateRows(tree).map((candidate) => [candidate.id, candidate.checked]),
+    candidateRows(tree).map((candidate) => [candidate.name, candidate.checked]),
     [
-      ['alpha-model', true],
-      ['beta-model', true],
-      ['gamma-model', false],
-      ['delta-model', false]
+      ['Alpha', true],
+      ['Beta Model', true],
+      ['Gamma Model', false],
+      ['Delta Model', false]
     ]
   );
   assert.ok(harness.fetchCalls.some((call) => call.url.endsWith('/api/mo-image/models')));
@@ -338,9 +363,9 @@ test('adopting the selection rewrites the list and fills display names from the 
   let tree = harness.renderRoot();
 
   // Uncheck a configured model, check one candidate the provider just listed.
-  candidateRows(tree).find((candidate) => candidate.id === 'beta-model').toggle();
+  candidateRows(tree).find((candidate) => candidate.name === 'Beta Model').toggle();
   tree = harness.renderRoot();
-  candidateRows(tree).find((candidate) => candidate.id === 'gamma-model').toggle();
+  candidateRows(tree).find((candidate) => candidate.name === 'Gamma Model').toggle();
   tree = harness.renderRoot();
 
   const adopt = findButton(tree, 'Update list');
@@ -362,7 +387,7 @@ test('采纳新模型之后自动配一遍：只对刚加进来的那些发一�
   await findButton(edited, 'Fetch available models').props.onClick();
   let tree = harness.renderRoot();
   // 勾上一个还没在列表里的模型，然后再采纳。
-  candidateRows(tree).find((candidate) => candidate.id === 'gamma-model').toggle();
+  candidateRows(tree).find((candidate) => candidate.name === 'Gamma Model').toggle();
   tree = harness.renderRoot();
   const adopt = findButton(tree, 'Update list');
   assert.ok(adopt);

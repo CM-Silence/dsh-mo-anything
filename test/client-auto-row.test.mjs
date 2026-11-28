@@ -158,7 +158,7 @@ test('image settings identify the active model by its display name', async () =>
   assert.doesNotMatch(text, /gpt-image-2\.5-flare/, 'the model id is only for parameters, never for display');
 });
 
-test('image settings show the active model ID when it has no display name', async () => {
+test('image settings show a readable label when the model has no display name', async () => {
   const seat = await loadClientSeat({
     providers: [{
       id: 'p1', name: 'Test', baseUrl: 'https://api.test/v1', key: '',
@@ -169,7 +169,7 @@ test('image settings show the active model ID when it has no display name', asyn
     defaults: {}
   });
   const text = collectText(seat.openPanel('settings')).join(' ');
-  assert.match(text, /gpt-image-2\.5-flare/);
+  assert.match(text, /GPT Image 2\.5 Flare/);
 });
 
 test('the Auto row stays available once a model is configured', async () => {
@@ -183,5 +183,5 @@ test('the Auto row stays available once a model is configured', async () => {
   });
   const text = collectText(seat.openModelPanel()).join(' ');
   assert.match(text, /(^|\s)自动(\s|$)/);
-  assert.match(text, /gpt-image-2\.5-flare/);
+  assert.match(text, /GPT Image 2\.5 Flare/);
 });

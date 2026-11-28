@@ -198,3 +198,36 @@ test('a signature-only provider still asks for its key', () => {
   assert.ok(labels.includes('form.apiKey'), 'expected the API key field');
   assert.deepEqual(credentialFields(tree).map((node) => node.props['data-mo-image-credential']), ['appId', 'apiSecret']);
 });
+
+test('video model options inherit preset image formats and save custom overrides inside input settings', () => {
+  const expandModel = (tree) => list(tree, (node) =>
+    node.props['aria-label'] === 'form.modelOptions 1')[0].props.onClick({ currentTarget: { focus() {} } });
+  const input = (tree) => list(tree, (node) => node.type === 'select' && node.props['aria-label'] === 'media.referenceInput')[0];
+  const preset = loadClient();
+  const presetProps = { kind: 'video', provider: providerOf('zhipu-video', { models: ['cogvideox-flash', 'viduq1-text'] }) };
+  expandModel(preset.render(presetProps));
+  assert.equal(input(preset.render(presetProps)), undefined);
+  assert.equal(MEDIA_PRESETS['zhipu-video'].imageInputs['cogvideox-flash'], 'data-url');
+  assert.equal(MEDIA_PRESETS['zhipu-video'].imageInputs['viduq1-text'], 'none');
+
+  const custom = loadClient();
+  let saved;
+  const customProps = { kind: 'video', onSave: (value) => { saved = value; }, provider: providerOf('custom-video', {
+    presetId: '', baseUrl: 'https://example.test', models: ['first', 'second'],
+    request: { path: '/video', body: '{"reference":"{{image}}"}', responseType: 'binary', format: 'mp4' }
+  }) };
+  expandModel(custom.render(customProps));
+  const panel = list(custom.render(customProps), (node) => 'data-mo-image-input-settings' in node.props)[0];
+  const customInput = input(panel);
+  assert.equal(customInput.props.value, 'none');
+  assert.equal(customInput.props.disabled, false);
+  customInput.props.onChange({ target: { value: 'json' } });
+  const editor = list(custom.render(customProps), (node) => node.props['aria-label'] === 'media.referenceInput.json')[0];
+  assert.equal(editor.type, 'textarea');
+  assert.deepEqual(JSON.parse(editor.props.placeholder), { image_url: '{{image_data_url}}' });
+  editor.props.onChange({ target: { value: '{"image":"{{image_base64}}"}' } });
+  list(custom.render(customProps), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  assert.equal(saved.modelOptions.first.imageInput, 'json');
+  assert.equal(saved.modelOptions.first.imageInputJson, '{"image":"{{image_base64}}"}');
+  assert.equal(saved.modelOptions.second, undefined);
+});

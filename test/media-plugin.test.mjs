@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,14 +41,19 @@ test('the DSH media tools save images, audio, and video in their own directories
       if (req.url === '/test/images/generations') {
         return res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ data: [{ b64_json: png }] }));
       }
-      if (req.url === '/test/audio/speech') return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(audio);
+      if (req.url === '/test/audio/speech' || req.url.startsWith('/test/text-to-speech/')) {
+        return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(audio);
+      }
       if (req.url === '/test/custom-sound') return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(audio);
-      if (req.url === '/test/models') return res.writeHead(200).end(JSON.stringify({ data: [
+      if (req.url === '/test/empty-sound') return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end();
+      if (['/test/models', '/test/catalog?kind=audio'].includes(req.url)) return res.writeHead(200).end(JSON.stringify({ data: [
         { id: 'local-tts', name: 'Local speech' }, { id: 'second-tts' }
       ] }));
-      if (req.url === '/test/text_to_video') return res.writeHead(200).end(JSON.stringify({ id: 'task-a' }));
-      if (req.url === '/test/tasks/task-a') return res.writeHead(200).end(JSON.stringify({ status: 'SUCCEEDED', output: [origin + '/clip.mp4'] }));
-      if (req.url === '/test/custom-clips') return res.writeHead(200, { 'Content-Type': 'video/mp4' }).end(video);
+      if (['/test/text_to_video', '/test/image_to_video'].includes(req.url)) return res.writeHead(200).end(JSON.stringify({ id: 'task-a' }));
+      if (req.url === '/test/tasks/task-a') return res.writeHead(200).end(JSON.stringify({
+        status: 'SUCCEEDED', output: [origin + '/clip.mp4'], alternate: { video: video.toString('base64') }
+      }));
+      if (['/test/', '/test/custom-clips'].includes(req.url)) return res.writeHead(200, { 'Content-Type': 'video/mp4' }).end(video);
       if (req.url === '/test/custom-clips?encoding=base64') {
         return res.writeHead(200).end(JSON.stringify({ data: { video: video.toString('base64') } }));
       }
@@ -76,6 +81,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   const origin = `http://127.0.0.1:${server.address().port}`;
   const presented = [];
   const events = new Map();
+  let turn = 7;
   const cookie = 'dsh-test-session=valid';
   const owner = { principal: { kind: 'owner' }, signal: new AbortController().signal };
   const authenticatedFetch = (url, options = {}) => fetch(url, {
@@ -91,7 +97,7 @@ test('the DSH media tools save images, audio, and video in their own directories
       };
       if (service === 'credentials') return credentials;
       if (service === 'sessionProjections') {
-        return { stateOf: (_session, key) => key === 'workingDirectory' ? workspace : { openTurnStartSeq: 1, lastTurn: 7 } };
+        return { stateOf: (_session, key) => key === 'workingDirectory' ? workspace : { openTurnStartSeq: 1, lastTurn: turn } };
       }
     },
     on: (event, callback) => events.set(event, callback)
@@ -99,13 +105,23 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.equal(name, 'dsh-mo-anything');
 
   const config = `${origin}/api/mo-anything/config`;
-  const put = (kind, provider, headers = {}) => authenticatedFetch(config, {
+  const put = (kind, provider, headers = {}, model = provider.models[0]) => authenticatedFetch(config, {
     method: 'PUT', headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify({ kind, config: { providers: [provider], active: { providerId: provider.id, model: provider.models[0] } } })
+    body: JSON.stringify({ kind, config: { providers: [provider], active: { providerId: provider.id, model } } })
+  });
+  const discover = (kind, provider) => authenticatedFetch(origin + '/api/mo-anything/models', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind, provider })
   });
   const baseUrl = `${origin}/test`;
-  const speech = { id: 'speech', presetId: 'openai-compatible-speech', baseUrl, models: ['local-tts'], options: { voice: 'preset' } };
-  const clip = { id: 'clip', presetId: 'runway', baseUrl, models: ['gen4.5'], apiKey: 'test-private-token' };
+  const speech = { id: 'speech', presetId: 'openai-compatible-speech', baseUrl, models: ['local-tts'],
+    names: { 'local-tts': 'Local speech' }, options: { voice: 'preset', format: 'mp3' },
+    modelOptions: { 'local-tts': { options: { voice: null }, locked: { input: true, output: false },
+      optionMappings: { voice: [{ value: 'requested', label: '主旁白' }],
+        format: [{ value: 'mp3', label: '压缩输出' }, { value: 'invalid', label: '不支持' }],
+        speed: [{ value: 1.5, label: '无枚举' }] } } } };
+  const clip = { id: 'clip', presetId: 'runway', baseUrl, models: ['gen4.5'], apiKey: 'test-private-token',
+    modelOptions: { 'gen4.5': { options: { duration: null, ratio: '720:1280' } } } };
   assert.equal((await fetch(config)).status, 401);
   assert.equal((await put('audio', speech, { Origin: 'https://different.invalid' })).status, 403);
   assert.equal((await put('video', speech)).status, 400);
@@ -117,6 +133,10 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.equal(view.config.audio.active.model, 'local-tts');
   assert.equal(view.config.audio.providers[0].protocol, 'openai-compatible-speech');
   assert.equal(view.config.audio.providers[0].presetId, '');
+  assert.deepEqual(view.config.audio.providers[0].modelOptions['local-tts'].locked, { input: true, output: false });
+  assert.deepEqual(view.config.audio.providers[0].modelOptions['local-tts'].optionMappings, {
+    voice: [{ value: 'requested', label: '主旁白' }], format: [{ value: 'mp3', label: '压缩输出' }]
+  });
   assert.equal(view.config.video.active.model, 'gen4.5');
   assert.equal(view.config.video.providers[0].keyConfigured, true);
   assert.doesNotMatch(JSON.stringify(view), /test-private-token|MO_ANYTHING_/);
@@ -126,15 +146,40 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.deepEqual([...secrets.values()], ['test-private-token']);
   assert.equal((await put('video', { ...unchanged, presetId: '', protocol: 'runway' })).status, 200);
   assert.deepEqual([...secrets.values()], ['test-private-token']);
-  const current = await tools.get('mo_media_settings').execute({ kind: 'audio' });
+  const mediaSettings = tools.get('mo_media_settings');
+  const current = await mediaSettings.execute({ kind: 'audio' });
   assert.deepEqual(Object.keys(current), ['audio']);
   assert.equal(current.audio.configured, true);
-  assert.equal(current.audio.defaults.voice, 'preset');
+  assert.deepEqual(Object.keys(current.audio.options), ['voice']);
+  assert.equal(current.audio.options.voice.labels.requested, '主旁白');
+  assert.equal(current.audio.defaults, undefined);
+  assert.doesNotMatch(JSON.stringify(current.audio), /preset|mp3/);
 
-  const session = { append: (event, value) => presented.push({ event, value }) };
+  const session = {
+    append: (event, value) => presented.push({ event, value }),
+    surface: { contentGeneration: 0 },
+    eventAt: (seq) => seq === 1 ? { type: 'system/message' } : undefined
+  };
+  const concluded = new Set();
+  const exec = (callId, toolSet = {}) => ({ callId, toolSet, agent: { session }, concludeTurn: () => concluded.add(callId) });
   const audioTool = tools.get('mo_audio_generate');
-  const audioExec = { callId: 'a', agent: { session } };
   const speechArgs = { prompt: '  Read these words.  ', options: { voice: 'requested' } };
+  const first = exec('a-settings');
+  const handoff = await audioTool.execute(speechArgs, first);
+  assert.equal(handoff.needsSettings, true);
+  assert.equal(handoff.settings.revision, 1);
+  assert.equal(handoff.settings.modelName, 'Local speech');
+  assert.deepEqual(handoff.settings.options, current.audio.options);
+  assert.equal(concluded.size, 0);
+  assert.deepEqual(JSON.parse(audioTool.output.render({}, handoff)[0].text), handoff);
+  assert.equal(audioTool.output.presentationMeta({}, handoff), null);
+  assert.deepEqual(await audioTool.execute(speechArgs, first), handoff);
+  const sibling = await audioTool.execute(speechArgs, exec('a-sibling', first.toolSet));
+  assert.equal(sibling.needsSettings, true);
+  assert.equal(sibling.settings, undefined);
+  assert.equal(calls.length, 0);
+
+  const audioExec = exec('a');
   const [spoken, replay] = await Promise.all([audioTool.execute(speechArgs, audioExec), audioTool.execute(speechArgs, audioExec)]);
   assert.deepEqual(replay, spoken);
   assert.equal(path.dirname(spoken.path), path.join(workspace, 'generated-audio'));
@@ -142,17 +187,43 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.equal(calls.length, 1);
   assert.equal(calls[0].body.input, speechArgs.prompt);
   assert.equal(calls[0].body.voice, 'requested');
+  assert.equal(calls[0].body.response_format, 'mp3');
+  assert.ok(concluded.has('a'));
+  const audioPreview = audioTool.output.presentationMeta({}, spoken).moAnythingMedia;
+  assert.equal(audioPreview.kind, 'audio');
+  assert.deepEqual(audioTool.output.render({}, spoken), []);
+  const audioLink = `${origin}/api/mo-anything/files/${audioPreview.token}`;
+  const playableAudio = await authenticatedFetch(audioLink);
+  assert.equal(playableAudio.headers.get('content-type'), 'audio/mpeg');
+  assert.deepEqual(Buffer.from(await playableAudio.arrayBuffer()), audio);
   events.get('tools/result')(audioExec, { isError: false });
   assert.equal(presented[0].value.files[0].path, spoken.path);
 
   const videoTool = tools.get('mo_video_generate');
-  const movie = await videoTool.execute({ prompt: 'Wind over grass.' }, { callId: 'v', agent: { session } });
+  const videoRead = exec('v-settings');
+  const videoSettings = await mediaSettings.execute({ kind: 'video' }, videoRead);
+  assert.equal(videoSettings.video.revision, 1);
+  assert.equal(videoSettings.video.model, 'gen4.5');
+  assert.deepEqual(Object.keys(videoSettings.video.options), ['duration']);
+  assert.deepEqual(videoSettings.video.imageModes, { first_frame: 1 });
+  const waiting = await videoTool.execute({ prompt: 'Wind over grass.' }, exec('v-sibling', videoRead.toolSet));
+  assert.equal(waiting.needsSettings, true);
+  assert.equal(calls.length, 1);
+  await assert.rejects(videoTool.execute({ prompt: 'Wind over grass.', options: { ratio: '1280:720' } }, exec('v-fixed')),
+    /Media settings mismatch \(not submitted\): Unsupported option/);
+  assert.equal(calls.length, 1);
+  const movie = await videoTool.execute({ prompt: 'Wind over grass.', options: { duration: 7 } }, exec('v'));
   assert.equal(path.dirname(movie.path), path.join(workspace, 'generated-videos'));
   assert.deepEqual(await readFile(movie.path), video);
   assert.equal(calls[1].auth, 'Bearer test-private-token');
+  assert.equal(calls[1].body.duration, 7);
+  assert.equal(calls[1].body.ratio, '720:1280');
   assert.equal(calls[2].auth, 'Bearer test-private-token');
   assert.equal(calls[3].auth, undefined);
-  const link = videoTool.output.render({}, movie)[0].text.match(/\(([^)]+)\)$/)[1];
+  const videoPreview = videoTool.output.presentationMeta({}, movie).moAnythingMedia;
+  assert.equal(videoPreview.kind, 'video');
+  assert.deepEqual(videoTool.output.render({}, movie), []);
+  const link = `${origin}/api/mo-anything/files/${videoPreview.token}`;
   assert.equal((await fetch(link, { method: 'HEAD' })).status, 401);
   const preview = await authenticatedFetch(link, { headers: { Range: 'bytes=4-7' } });
   assert.equal(preview.status, 206);
@@ -160,6 +231,65 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.equal(preview.headers.get('content-type'), 'video/mp4');
   assert.equal(await preview.text(), 'ftyp');
   assert.equal((await authenticatedFetch(link + 'altered')).status, 404);
+
+  const reference = path.join(workspace, 'first-frame.png');
+  await writeFile(reference, Buffer.from(png, 'base64'));
+  const fromImage = { prompt: 'The grass moves in the wind.', images: [reference] };
+  const beforeImage = calls.length;
+  await assert.rejects(videoTool.execute({ ...fromImage, image_mode: 'reference' }, exec('v-unsupported')), /不支持此图片用途/);
+  assert.equal(calls.length, beforeImage);
+  const videoImageExec = exec('v-image');
+  const [imageMovie, imageReplay] = await Promise.all([
+    videoTool.execute(fromImage, videoImageExec), videoTool.execute(fromImage, videoImageExec)
+  ]);
+  assert.deepEqual(imageMovie, imageReplay);
+  assert.deepEqual(await readFile(imageMovie.path), video);
+  assert.equal(calls[beforeImage].url, '/test/image_to_video');
+  assert.equal(calls[beforeImage].body.promptImage, `data:image/png;base64,${png}`);
+  assert.equal(calls.length, beforeImage + 3);
+  await assert.rejects(videoTool.execute({ ...fromImage, images: [path.join(workspace, 'another-frame.png')] }, videoImageExec),
+    { code: 'call_conflict' });
+
+  turn++;
+  const beforeChange = calls.length;
+  assert.equal((await put('audio', { ...speech, options: { ...speech.options, speed: 1.1 } })).status, 200);
+  assert.equal((await mediaSettings.execute({ kind: 'audio' }, exec('a-hidden-change'))).audio.unchanged, true);
+  assert.equal((await put('audio', { ...speech, names: {}, options: { voice: 'selector-voice' },
+    modelOptions: { 'local-tts': { promptOptimization: false } } })).status, 200);
+  const delta = await audioTool.execute({ prompt: 'Read with the selector voice.' }, exec('a-delta'));
+  assert.equal(delta.needsSettings, true);
+  assert.equal(delta.settings.changes.promptOptimization, false);
+  assert.match(delta.settings.changes.promptGuide, /逐字稿/);
+  assert.deepEqual(delta.settings.removed, ['modelName', 'options']);
+  assert.equal(delta.settings.baseRevision, 1);
+  assert.equal(delta.settings.revision, 2);
+  assert.equal(calls.length, beforeChange);
+  assert.equal((await mediaSettings.execute({ kind: 'video' }, exec('v-unchanged'))).video.unchanged, true);
+
+  session.surface.contentGeneration++;
+  events.get('session/event')(session, { type: 'system/message', surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 } });
+  const inspect = { prompt: 'Read with the selector voice.', inspect_result: true };
+  const defaultSpeech = await audioTool.execute(inspect, exec('a-next'));
+  assert.ok(defaultSpeech.path);
+  assert.equal(calls.at(-1).body.voice, 'selector-voice');
+  assert.equal(concluded.has('a-next'), false);
+  assert.deepEqual(JSON.parse(audioTool.output.render(inspect, defaultSpeech)[0].text), { path: defaultSpeech.path });
+  await assert.rejects(audioTool.execute({ prompt: 'Read this.', options: { voice: 'override' } }, exec('a-invalid')),
+    /Media settings mismatch \(not submitted\): Unsupported option/);
+  assert.equal(calls.length, beforeChange + 1);
+
+  turn = 15;
+  const periodic = await audioTool.execute({ prompt: 'Keep reading.' }, exec('a-periodic'));
+  assert.equal(periodic.needsSettings, true);
+  assert.equal(periodic.settings.revision, 2);
+  assert.equal(periodic.settings.baseRevision, undefined);
+  assert.equal(periodic.settings.options, undefined);
+  session.surface.contentGeneration++;
+  const compacted = await audioTool.execute({ prompt: 'Keep reading.' }, exec('a-compacted'));
+  assert.deepEqual(compacted.settings, periodic.settings);
+  const refreshed = await mediaSettings.execute({ kind: 'audio', refresh: true }, exec('a-refresh'));
+  assert.deepEqual(refreshed.audio, periodic.settings);
+  assert.equal(calls.length, beforeChange + 1);
 
   const imageModel = 'gpt-image-1';
   const imageConfig = await authenticatedFetch(`${origin}/api/mo-image/config`, {
@@ -194,7 +324,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.deepEqual(Buffer.from(await legacyPreview.arrayBuffer()), Buffer.from(png, 'base64'));
 
   const fallbackCases = [
-    [audioTool, speechArgs, ['mo-anything', 'out', 'generated-audio']],
+    [audioTool, { prompt: speechArgs.prompt }, ['mo-anything', 'out', 'generated-audio']],
     [videoTool, { prompt: 'Wind over grass.' }, ['mo-anything', 'out', 'generated-videos']]
   ];
   for (const [tool, args, relative] of fallbackCases) {
@@ -207,30 +337,63 @@ test('the DSH media tools save images, audio, and video in their own directories
   await assert.rejects(videoTool.execute({ prompt: 'Another clip.' }), /Add an API key/);
 
   const custom = { ...unchanged, presetId: '', protocol: 'custom-video', models: ['custom-clip'], request: {
-    path: '/custom-clips', body: '{"caption":"{{prompt}}","model":"{{model}}"}', responseType: 'binary', format: 'mp4'
+    path: '/', body: '{"caption":"{{prompt}}","model":"{{model}}"}', responseType: 'binary', format: 'mp4'
   } };
   assert.equal((await put('video', { ...custom, request: { ...custom.request, path: '//other.test' } })).status, 400);
   assert.equal((await put('video', custom)).status, 200);
+  const savedVideo = (await (await authenticatedFetch(config)).json()).config.video.providers[0];
+  assert.equal(savedVideo.request.path, '/');
+  assert.equal(savedVideo.modelsPath, undefined);
+  const callsBeforeDiscovery = calls.length;
+  assert.equal((await discover('video', savedVideo)).status, 400);
+  assert.equal(calls.length, callsBeforeDiscovery);
   const generated = await videoTool.execute({ prompt: 'A custom clip.' });
   assert.deepEqual(await readFile(generated.path), video);
+  assert.equal(calls.at(-1).url, '/test/');
   assert.deepEqual(calls.at(-1).body, { caption: 'A custom clip.', model: 'custom-clip' });
 
-  const speechSetup = { ...speech, apiKey: 'catalog-key', auth: { mode: 'basic' },
+  const imageOptions = { imageInput: 'base64' };
+  assert.equal((await put('video', { ...custom, modelOptions: { 'custom-clip': imageOptions } })).status, 400);
+  const customImage = { ...custom, modelOptions: { 'custom-clip': { ...imageOptions,
+    exposedParams: ['batch', 'caption', 'pictures'],
+    request: { path: '/custom-clips', body: '{"caption":"{{prompt}}","pictures":"{{images}}","batch":1,"seed":42}' }
+  } } };
+  assert.equal((await put('video', customImage)).status, 200);
+  const customSettings = (await mediaSettings.execute({ kind: 'video' })).video;
+  assert.equal(customSettings.imageInput, 'base64');
+  assert.deepEqual(customSettings.imageModes, { first_frame: 1, reference: 30 });
+  assert.deepEqual(customSettings.options, { batch: { type: 'number' } });
+  const beforeOverride = calls.length;
+  for (const options of [{ seed: 1 }, { pictures: ['fake'] }, { caption: 'override' }, { batch: '2' }]) {
+    await assert.rejects(videoTool.execute({ prompt: 'Animate the picture.', images: [picture.path], options }),
+      /Media settings mismatch/);
+  }
+  assert.equal(calls.length, beforeOverride);
+  await videoTool.execute({ prompt: 'Animate the picture.', images: [picture.path], options: { batch: 2 } });
+  assert.deepEqual(calls.at(-1).body, { caption: 'Animate the picture.', pictures: [png], batch: 2, seed: 42 });
+
+  const jsonOptions = { imageInput: 'json', imageInputJson: '{"inputs":{"image_url":"{{image_data_url}}"}}' };
+  assert.equal((await put('video', { ...custom, modelOptions: { 'custom-clip': jsonOptions } })).status, 200);
+  assert.equal((await mediaSettings.execute({ kind: 'video' })).video.imageInput, 'json');
+  await videoTool.execute({ prompt: 'Animate this photo.', images: [picture.path] });
+  assert.deepEqual(calls.at(-1).body, { caption: 'Animate this photo.', model: 'custom-clip', inputs: { image_url: `data:image/png;base64,${png}` } });
+
+  const speechSetup = { ...speech, modelsPath: '/catalog?kind=audio', apiKey: 'catalog-key', auth: { mode: 'basic' },
     models: ['local-tts', 'second-tts'], names: { 'local-tts': 'My local voice' },
     modelOptions: { 'local-tts': { options: { voice: 'row-default' } } }
   };
   assert.equal((await put('audio', speechSetup)).status, 200);
   const { apiKey: _speechKey, ...connection } = speechSetup;
-  const catalog = await authenticatedFetch(`${origin}/api/mo-anything/models`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ kind: 'audio', provider: connection })
-  });
+  const catalog = await discover('audio', connection);
   assert.equal(catalog.status, 200);
   assert.deepEqual(await catalog.json(), { ok: true,
-    models: ['local-tts', 'second-tts'], names: { 'local-tts': 'Local speech', 'second-tts': '' }
+    models: ['local-tts', 'second-tts'], allModels: ['local-tts', 'second-tts'], filteredCount: 0,
+    names: { 'local-tts': 'Local speech', 'second-tts': '' }
   });
   assert.equal(calls.at(-1).auth, 'Basic ' + Buffer.from('catalog-key').toString('base64'));
   const reloaded = await (await authenticatedFetch(config)).json();
+  assert.equal(reloaded.config.audio.providers[0].modelsPath, '/catalog?kind=audio');
+  assert.equal(calls.at(-1).url, '/test/catalog?kind=audio');
   assert.equal(reloaded.config.audio.providers[0].names['local-tts'], 'My local voice');
   await audioTool.execute({ prompt: 'Local defaults.' });
   assert.equal(calls.at(-1).body.voice, 'row-default');
@@ -242,28 +405,201 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.equal((await put('video', withOutput)).status, 200);
   assert.deepEqual(await readFile((await videoTool.execute({ prompt: 'A Base64 clip.' })).path), video);
 
+  const nativeOverride = { ...clip, presetId: '', protocol: 'runway',
+    output: { responseType: 'base64', responsePath: 'alternate.video' } };
+  assert.equal((await put('video', nativeOverride)).status, 200);
+  const nativeSaved = (await (await authenticatedFetch(config)).json()).config.video.providers[0];
+  assert.deepEqual(nativeSaved.output, nativeOverride.output);
+  const nativeStart = calls.length;
+  const nativeAsset = await videoTool.execute({ prompt: 'A native clip with a response override.' });
+  assert.deepEqual(await readFile(nativeAsset.path), video);
+  assert.equal(path.extname(nativeAsset.path), '.mp4');
+  assert.deepEqual(calls.slice(nativeStart).map(({ url }) => url), ['/test/text_to_video', '/test/tasks/task-a']);
+  const nativeModelOverride = { ...nativeOverride, modelOptions: { 'gen4.5': {
+    output: { responseType: 'url', responsePath: 'output.0' }
+  } } };
+  assert.equal((await put('video', nativeModelOverride)).status, 200);
+  assert.deepEqual(await readFile((await videoTool.execute({ prompt: 'A model-specific response override.' })).path), video);
+  assert.equal(calls.at(-1).url, '/clip.mp4');
+
+  const workflow = '{"1":{"class_type":"Text","inputs":{"text":"{{prompt}}","fps":24}}}';
+  const workflowUrl = `${origin}/api/mo-anything/workflow`;
+  const parse = (value, headers) => ({
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ workflow: value })
+  });
+  assert.equal((await fetch(workflowUrl, parse(workflow))).status, 401);
+  assert.equal((await authenticatedFetch(workflowUrl, parse(workflow, { Origin: 'https://different.invalid' }))).status, 403);
+  assert.equal((await authenticatedFetch(workflowUrl, parse('{}'))).status, 400);
+  const parsed = await authenticatedFetch(workflowUrl, parse(workflow));
+  assert.deepEqual(await parsed.json(), { ok: true, graph: JSON.parse(workflow) });
   const local = { id: 'local-video', presetId: 'comfyui-video', baseUrl, models: ['my-workflow'],
-    modelOptions: { 'my-workflow': { workflow: '{"1":{"class_type":"Text","inputs":{"text":"{{prompt}}"}}}' } }
+    modelOptions: { 'my-workflow': { workflow, output: { format: 'mp4' }, exposedParams: ['1.fps', '1.text'] } }
   };
-  assert.equal((await put('video', local)).status, 200);
-  assert.deepEqual(await readFile((await videoTool.execute({ prompt: 'A local clip.' })).path), video);
-  assert.equal(calls.findLast((call) => call.url === '/test/prompt').body.prompt[1].inputs.text, 'A local clip.');
+  const savedLocal = await put('video', local);
+  assert.equal(savedLocal.status, 200);
+  assert.deepEqual((await savedLocal.json()).config.video.providers[0].modelOptions['my-workflow'].output, { format: 'mp4' });
+  const noImageCalls = calls.length;
+  await assert.rejects(videoTool.execute({ prompt: 'Animate the photo.', images: [picture.path] }, exec('v-unsupported-model')),
+    /不支持图生视频.*请到设置 → 视频模型/);
+  assert.equal(calls.length, noImageCalls);
+  assert.deepEqual((await mediaSettings.execute({ kind: 'video' })).video.options, { '1.fps': { type: 'number' } });
+  assert.deepEqual(await readFile((await videoTool.execute({ prompt: 'A local clip.', options: { '1.fps': 30 } })).path), video);
+  assert.deepEqual(calls.findLast((call) => call.url === '/test/prompt').body.prompt[1].inputs, { text: 'A local clip.', fps: 30 });
+
+  const modelOptions = local.modelOptions['my-workflow'];
+  const hiddenLocal = { ...local, modelOptions: { 'my-workflow': { ...modelOptions,
+    hiddenParams: ['1.fps'], lockedParams: ['1.text'] } } };
+  const hiddenResponse = await put('video', hiddenLocal);
+  assert.equal(hiddenResponse.status, 200);
+  const hiddenConfig = (await hiddenResponse.json()).config.video.providers.find((provider) => provider.id === 'local-video')
+    .modelOptions['my-workflow'];
+  assert.deepEqual(hiddenConfig.hiddenParams, ['1.fps']);
+  assert.deepEqual(hiddenConfig.lockedParams, ['1.text']);
+  assert.equal(hiddenConfig.exposedParams, undefined);
+  assert.equal((await mediaSettings.execute({ kind: 'video' })).video.options, undefined);
+  assert.ok((await videoTool.execute({ prompt: 'Keep the workflow defaults.' })).path);
+  assert.equal(calls.findLast((call) => call.url === '/test/prompt').body.prompt[1].inputs.fps, JSON.parse(workflow)[1].inputs.fps);
 
   const customAudio = {
-    id: 'shared-audio', protocol: 'custom-audio', baseUrl, models: ['multi-voice', 'multi-sound'],
+    id: 'shared-audio', protocol: 'custom-audio', baseUrl, modelsPath: '/catalog?kind=audio', models: ['multi-voice', 'multi-sound'],
     request: { path: '', body: '{}', responseType: 'binary', format: 'mp3' },
     modelOptions: {
       'multi-voice': { audioType: 'speech', request: { path: '/audio/speech', body: '{"input":"{{prompt}}"}' } },
-      'multi-sound': { audioType: 'sound-effects', request: { path: '/custom-sound', body: '{"description":"{{prompt}}"}' } }
+      'multi-sound': { audioType: 'sound-effects', exposedParams: ['loop'],
+        request: { path: '/custom-sound', body: '{"description":"{{prompt}}","loop":false}' } }
     }
   };
   assert.equal((await put('audio', customAudio)).status, 200);
+  const savedAudio = (await (await authenticatedFetch(config)).json()).config.audio.providers[0];
+  assert.equal(savedAudio.modelsPath, '/catalog?kind=audio');
+  assert.equal((await discover('audio', savedAudio)).status, 200);
+  assert.equal(calls.at(-1).url, '/test/catalog?kind=audio');
   assert.deepEqual(await readFile((await audioTool.execute({ prompt: 'Read aloud.' })).path), audio);
   assert.deepEqual(calls.at(-1).body, { input: 'Read aloud.' });
   assert.equal((await put('audio', { ...customAudio, models: ['multi-sound', 'multi-voice'] })).status, 200);
   const soundSettings = await tools.get('mo_media_settings').execute({ kind: 'audio' });
   assert.equal(soundSettings.audio.audioType, 'sound-effects');
-  assert.deepEqual(await readFile((await audioTool.execute({ prompt: 'A closing door.' })).path), audio);
+  assert.deepEqual(soundSettings.audio.options, { loop: { type: 'boolean' } });
+  assert.deepEqual(await readFile((await audioTool.execute({ prompt: 'A closing door.', options: { loop: true } })).path), audio);
   assert.equal(calls.at(-1).url, '/test/custom-sound');
-  assert.deepEqual(calls.at(-1).body, { description: 'A closing door.' });
+  assert.deepEqual(calls.at(-1).body, { description: 'A closing door.', loop: true });
+
+  const audioFolder = path.join(home, 'mo-anything', 'out', 'generated-audio');
+  const existingAudio = (await readdir(audioFolder)).sort();
+  const emptyAudio = { ...customAudio, models: ['empty'], modelOptions: {
+    empty: { request: { path: '/empty-sound', body: '{}' } }
+  } };
+  assert.equal((await put('audio', emptyAudio)).status, 200);
+  await assert.rejects(audioTool.execute({ prompt: 'Check stream failure cleanup.' }), /returned no media/);
+  assert.deepEqual((await readdir(audioFolder)).sort(), existingAudio);
+
+  const submissions = calls.length;
+  await assert.rejects(audioTool.execute({ prompt: 'x'.repeat(32_001) }), /up to 32000 characters/);
+  assert.equal(calls.length, submissions, 'an unlisted limit keeps the default without submitting');
+
+  const longSpeechAlias = 'catalog/eleven-v4-2026-01';
+  const sharedElevenLabs = { id: 'shared-elevenlabs', protocol: 'elevenlabs', baseUrl, apiKey: 'mock-key',
+    models: [longSpeechAlias, 'music_v2_5'] };
+  assert.equal((await put('audio', sharedElevenLabs)).status, 200);
+  const longPrompt = 'x'.repeat(100_000);
+  const longSpeech = await audioTool.execute({ prompt: longPrompt });
+  assert.deepEqual(await readFile(longSpeech.path), audio);
+  assert.equal(calls.at(-1).body.text, longPrompt);
+  assert.equal(calls.at(-1).body.model_id, longSpeechAlias);
+  const afterLongSpeech = calls.length;
+  await assert.rejects(audioTool.execute({ prompt: longPrompt + 'x' }), /up to 100000 characters/);
+
+  const { apiKey: _elevenLabsKey, ...elevenLabsConfig } = sharedElevenLabs;
+  assert.equal((await put('audio', { ...elevenLabsConfig, models: ['music_v2_5', longSpeechAlias] })).status, 200);
+  await assert.rejects(audioTool.execute({ prompt: 'x'.repeat(4101) }), /up to 4100 characters/);
+  assert.equal(calls.length, afterLongSpeech, 'provider-specific limits are checked before submission');
+
+  const candidate = 'gateway/candidate-v2';
+  const autoAudio = {
+    ...customAudio, name: 'Shared media', models: ['multi-voice', candidate],
+    modelOptions: {
+      'multi-voice': customAudio.modelOptions['multi-voice'],
+      [candidate]: { audioType: 'sound-effects', request: {
+        path: '/custom-sound', body: '{"model_id":"{{model}}","description":"{{prompt}}"}'
+      } }
+    }
+  };
+  const autoVideo = {
+    id: 'auto-clip', name: 'Shared media', baseUrl, protocol: 'custom-video', models: ['base-clip', candidate],
+    request: { path: '/custom-clips', body: '{"prompt":"{{prompt}}","model":"{{model}}"}', responseType: 'binary', format: 'mp4' },
+    modelOptions: {
+      [candidate]: { imageInput: 'data-url', exposedParams: ['render_quality'], request: {
+        path: '/custom-clips', body: '{"engine":"{{model}}","description":"{{prompt}}","render_quality":"medium","frame":"{{image}}"}'
+      } }
+    }
+  };
+  const saveAutoAudio = await put('audio', autoAudio, {}, 'auto');
+  const saveAutoVideo = await put('video', autoVideo, {}, 'auto');
+  assert.equal(saveAutoAudio.status, 200);
+  assert.equal(saveAutoVideo.status, 200);
+  assert.equal((await saveAutoAudio.json()).config.audio.active.model, 'auto');
+  assert.equal((await saveAutoVideo.json()).config.video.active.model, 'auto');
+  const autoCatalog = await mediaSettings.execute({ refresh: true }, exec('auto-context'));
+  assert.deepEqual(autoCatalog.audio.models, autoAudio.models);
+  assert.deepEqual(autoCatalog.video.models, autoVideo.models);
+  assert.equal(autoCatalog.audio.model, 'auto');
+  assert.equal(autoCatalog.video.model, 'auto');
+  assert.deepEqual(autoCatalog.audio.audioTypeIndexes, { speech: [0], 'sound-effects': [1] });
+  assert.deepEqual(autoCatalog.video.referenceModelIndexes, [1]);
+  assert.equal(autoCatalog.audio.promptGuide, undefined);
+  assert.equal(autoCatalog.video.options, undefined);
+
+  const audioDetail = (await mediaSettings.execute({ kind: 'audio', model: candidate }, exec('auto-audio-detail'))).audio;
+  const videoDetail = (await mediaSettings.execute({ kind: 'video', model: candidate }, exec('auto-video-detail'))).video;
+  assert.equal(audioDetail.model, candidate);
+  assert.equal(audioDetail.audioType, 'sound-effects');
+  assert.equal(audioDetail.revision, 1);
+  assert.equal(videoDetail.revision, 1, 'audio and video candidate snapshots are independent');
+  assert.deepEqual(videoDetail.imageModes, { first_frame: 1 });
+  assert.equal(videoDetail.options.render_quality.type, 'string');
+  assert.ok((await mediaSettings.execute({ kind: 'audio', model: candidate }, exec('auto-audio-repeat'))).audio.unchanged);
+  assert.ok((await mediaSettings.execute({ kind: 'video', model: 'another-provider' })).video.hint);
+
+  await assert.rejects(audioTool.execute({ prompt: 'Invalid ID type.', model: 2 }), /Pass a nonempty model ID/);
+  await assert.rejects(audioTool.execute({ prompt: 'Auto model without ID.' }, exec('auto-missing')), /Model Auto requires/);
+  await assert.rejects(audioTool.execute({ prompt: 'Use an unknown model.', model: 'candidate-v2' }, exec('auto-unknown')), /current provider catalog/);
+  await assert.rejects(videoTool.execute({ prompt: 'Animate an image.', model: 'base-clip', images: [picture.path] }, exec('auto-bad-ref')), /不支持图生视频/);
+  assert.equal(calls.length, afterLongSpeech, 'invalid model or image mode never submits a request');
+
+  const sound = await audioTool.execute({ model: candidate, prompt: 'Close the door.' }, exec('auto-audio'));
+  assert.equal(sound.model, candidate);
+  assert.deepEqual(calls.at(-1).body, { model_id: candidate, description: 'Close the door.' });
+  const clipArgs = { model: candidate, prompt: 'Track the scene.', images: [picture.path], options: { render_quality: 'high' } };
+  const clipExec = exec('auto-video');
+  const [autoClip, sameClip] = await Promise.all([videoTool.execute(clipArgs, clipExec), videoTool.execute(clipArgs, clipExec)]);
+  assert.deepEqual(autoClip, sameClip);
+  assert.equal(autoClip.model, candidate);
+  assert.equal(calls.length, afterLongSpeech + 2, 'both Auto generations each submit once');
+  assert.deepEqual(calls.at(-1).body, {
+    engine: candidate, description: 'Track the scene.', render_quality: 'high', frame: 'data:image/png;base64,' + png
+  });
+  await assert.rejects(videoTool.execute({ ...clipArgs, model: 'base-clip' }, clipExec), /指纹不一致/);
+  assert.equal(calls.length, afterLongSpeech + 2);
+
+  autoVideo.modelOptions[candidate].request.body = '{"backend_model":"{{model}}","description":"{{prompt}}","render_quality":"medium","frame":"{{image}}"}';
+  assert.equal((await put('video', autoVideo, {}, 'auto')).status, 200);
+  const updated = await videoTool.execute(clipArgs, exec('auto-video-changed'));
+  assert.equal(updated.needsSettings, true);
+  assert.notEqual(updated.settings.changes.candidateRevision, autoCatalog.video.candidateRevision);
+  assert.equal(calls.length, afterLongSpeech + 2);
+
+  delete autoVideo.modelOptions[candidate].exposedParams;
+  assert.equal((await put('video', autoVideo, {}, 'auto')).status, 200);
+  await assert.rejects(videoTool.execute(clipArgs), /Unsupported option: render_quality/);
+  assert.equal(calls.length, afterLongSpeech + 2);
+  const defaultClip = await videoTool.execute({ model: candidate, prompt: 'Use saved quality.', images: [picture.path] });
+  assert.equal(defaultClip.model, candidate);
+  assert.equal(calls.at(-1).body.backend_model, candidate);
+  assert.equal(calls.at(-1).body.render_quality, 'medium');
+
+  assert.equal((await put('audio', autoAudio)).status, 200);
+  await assert.rejects(audioTool.execute({ model: candidate, prompt: 'Close the door.' }), /fixed the model to multi-voice/);
+  const fixed = await audioTool.execute({ prompt: 'Fixed model.' });
+  assert.equal(fixed.model, 'multi-voice');
+  assert.deepEqual(calls.at(-1).body, { input: 'Fixed model.' });
 });

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
+import { adapterManifest, providerPresetManifest } from '../lib/adapters.js';
 import { normalizeConfig } from '../lib/config-store.js';
 import { resolveConfiguredOutput } from '../lib/provider-operations.js';
 
@@ -100,6 +101,7 @@ const LOCAL_DEPLOYER_FIXTURE = [
 function loadClient({
   customMode = false,
   preserveFormState = false,
+  adapters = ADAPTERS,
   providerPresets = [],
   localPresets = []
 } = {}) {
@@ -193,7 +195,7 @@ function loadClient({
     React, render,
     h: React.createElement,
     setCatalog() { api.__test.applyCatalog({
-      adapters: ADAPTERS, providerPresets: providerPresets, localPresets: localPresets, capabilities: [],
+      adapters, providerPresets: providerPresets, localPresets: localPresets, capabilities: [],
       outputPresets: ['auto', 'openai', 'binary', 'task-json']
     }); },
     form() { return api.__test.ImageProviderForm; }
@@ -377,7 +379,7 @@ test('协议确定时锁死这三项：鉴权方式、文生图返回格式、�
   assert.ok(protocolPanelControls(relay)['图生图端点'], '图生图端点跟着协议照常渲染');
 });
 
-test('自定义协议可选返回预设或手写 JSON，未选协议时仍显示协议默认项', () => {
+test('自定义协议可选返回预设或手写 JSON，未选协议时两个返回格式禁用', () => {
   for (const adapter of ['custom', '']) {
     const client = loadClient();
     client.setCatalog();
@@ -395,14 +397,15 @@ test('自定义协议可选返回预设或手写 JSON，未选协议时仍显示
     for (const label of ['文生图返回格式', '图生图返回格式']) {
       const select = controls[label];
       assert.ok(select, (adapter || '(自动)') + '：' + label + ' 要渲染');
-      const defaultOption = adapter === 'custom' ? '' : 'inherit';
       const options = collect(select, (item) => item.type === 'option');
       assert.deepEqual(
         options.map((option) => option.props.value),
-        [defaultOption, 'openai', 'binary', 'task-json', 'custom-json']
+        ['', 'openai', 'binary', 'task-json', 'custom-json']
       );
-      assert.equal(select.props.value, defaultOption);
-      assert.equal(options[0].props.disabled, adapter === 'custom', '自定义协议的未选择状态不能选回去');
+      assert.equal(select.props.value, '');
+      assert.equal(text(options[0]).join(''), '未选择');
+      assert.equal(options[0].props.disabled, true);
+      assert.equal(select.props.disabled, !adapter);
     }
   }
 });
@@ -1912,6 +1915,31 @@ function fetchButton(node) {
   return collect(node, (item) => item.type === 'button' && text(item).join(' ').includes('form.fetchModels')).pop();
 }
 
+
+test('有实时目录的第三方生图预设也能独立选择内置模型', () => {
+  const adapters = adapterManifest();
+  const providerPresets = providerPresetManifest();
+  const openrouter = providerPresets.find((preset) => preset.id === 'openrouter');
+  const render = (presetId) => {
+    const client = loadClient({ adapters, providerPresets, preserveFormState: true });
+    client.setCatalog();
+    return () => renderForm(client, { ...openrouter, id: 'cloud', presetId, models: ['custom-image-model'], names: {} });
+  };
+  const chooseButton = (tree) => collect(tree, (node) => node.type === 'button'
+    && text(node).includes('form.choosePresetModels'))[0];
+  const provider = render('openrouter');
+  const tree = provider();
+  assert.ok(fetchButton(tree));
+  assert.equal(chooseButton(tree).props.className, fetchButton(tree).props.className);
+  chooseButton(tree).props.onClick();
+  const dialog = collect(provider(), (node) => node.props?.role === 'dialog')[0];
+  assert.ok(dialog);
+  assert.match(text(dialog).join(' '), /Gemini 3\.1 Flash Image/);
+  const custom = render('')();
+  assert.ok(fetchButton(custom));
+  assert.equal(chooseButton(custom), undefined);
+});
+
 test('自定义协议填了模型列表地址才给出拉取按钮', () => {
   const withUrl = loadClient({ customMode: true });
   withUrl.setCatalog();
@@ -2300,44 +2328,28 @@ test('模型选项分成输入设置与输出设置两块折叠区：默认都�
     'false', '锁图标显示为未锁');
 });
 
-test('云端预设的模型行没有模型选项：预设定死了输入与返回', () => {
-  const client = loadClient({ preserveFormState: true });
-  client.setCatalog();
-  const provider = {
-    id: 'p1', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', adapter: 'openai-images',
-    presetId: 'openai', models: ['gpt-image-1'], names: {}
-  };
-  const tree = renderForm(client, provider);
-  const row = collect(tree, (item) => String((item.props || {}).className || '').includes('modelRow'))[0];
-  assert.ok(row, '模型行在');
-  // 箭头还在，但禁用：同一份列表里有的行有箭头、有的没有，看着像漏渲染。
-  const toggle = modelOptionsToggle(row);
-  assert.ok(toggle, '箭头照旧渲染');
-  assert.equal(toggle.props.disabled, true, '禁用它（这份配置不由你改）');
-  assert.equal(toggle.props['data-mo-image-model-options'], 'unavailable', '标记成不可用');
-  assert.equal(modelSection(tree, 'data-mo-image-input-settings'), null, '没有输入设置');
-  assert.equal(modelSection(tree, 'data-mo-image-output-settings'), null, '没有输出设置');
-  // 点下去也不会展开（禁用态在浏览器里本来就不触发，这里再挡一次）。
-  toggle.props.onClick({ currentTarget: { focus() {} } });
-  assert.equal(modelSection(renderForm(client, provider), 'data-mo-image-input-settings'), null, '点了也不展开');
-});
-
-test('云端声明式预设也隐藏自定义端点、模型选项与协议设置', () => {
-  const client = loadClient({ preserveFormState: true });
-  client.setCatalog();
-  const provider = {
-    id: 'p1', name: 'Fireworks', baseUrl: 'https://api.fireworks.ai/inference/v1', adapter: 'custom', presetId: 'fireworks',
-    operations: { generate: { path: 'render', output: 'binary' } }, models: ['m'], names: {}
-  };
-  const tree = renderForm(client, provider);
-  assert.equal(collect(tree, (item) => item.props['data-mo-image-protocol-settings'] !== undefined).length, 0);
-  assert.equal(collect(tree, (item) => item.props['data-mo-image-output-settings'] !== undefined).length, 0);
-  assert.equal(collect(tree, (item) => item.props['data-mo-image-input-settings'] !== undefined).length, 0);
-  assert.equal(collect(tree, (item) => item.props.name === 'route-generate').length, 0);
-  const toggle = collect(tree, (item) => item.type === 'button'
-    && typeof item.props['aria-expanded'] === 'boolean')[0];
-  assert.ok(toggle, '模型行箭头照旧渲染');
-  assert.equal(toggle.props.disabled, true, '只是禁用');
+test('云端预设可展开模型选项，提供商级协议配置仍由预设决定', () => {
+  const cases = [
+    { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', adapter: 'openai-images',
+      presetId: 'openai', models: ['gpt-image-1'] },
+    { name: 'Fireworks', baseUrl: 'https://api.fireworks.ai/inference/v1', adapter: 'custom',
+      presetId: 'fireworks', operations: { generate: { path: 'render', output: 'binary' } }, models: ['m'] }
+  ];
+  for (const preset of cases) {
+    const client = loadClient({ preserveFormState: true });
+    client.setCatalog();
+    const provider = { id: 'p1', ...preset, names: {} };
+    const render = () => renderForm(client, provider);
+    const row = expandModelOptions(client, provider, render);
+    const toggle = modelOptionsToggle(row);
+    assert.equal(toggle.props.disabled, false, preset.name);
+    assert.equal(toggle.props['data-mo-image-model-options'], 'available', preset.name);
+    assert.ok(modelSection(row, 'data-mo-image-input-settings'), preset.name);
+    assert.ok(modelSection(row, 'data-mo-image-output-settings'), preset.name);
+    const tree = render();
+    assert.equal(collect(tree, (node) => node.props['data-mo-image-protocol-settings'] !== undefined).length, 0);
+    assert.equal(collect(tree, (node) => node.props.name === 'route-generate').length, 0);
+  }
 });
 
 test('预设来源的锁只影响 UI：已存的返回格式与输入覆盖保存后原样带回', async () => {
@@ -2371,7 +2383,7 @@ test('预设来源的锁只影响 UI：已存的返回格式与输入覆盖保�
   assert.deepEqual(entry.params, [{ name: 'seed', type: 'number', default: '1', description: '' }], '参数表原样带回');
 });
 
-test('预设来源的 ComfyUI 输入默认可改，模型返回覆盖默认锁定', () => {
+test('ComfyUI 预设的输入与输出独立锁定和解锁', () => {
   const client = loadClient({ preserveFormState: true });
   client.setCatalog();
   const provider = {
@@ -2379,17 +2391,16 @@ test('预设来源的 ComfyUI 输入默认可改，模型返回覆盖默认锁�
     presetId: 'comfyui', models: ['flux.safetensors'], names: {}
   };
   const row = expandModelOptions(client, provider, () => renderForm(client, provider));
-  // 输入参数：工作流的参数映射预设给不了，锁住等于让这个模型配不下去。
   // 第一把 prompt 锁现在在「输入设置」标题行（第二把在「常规」方框里，同一个键）。
   const input = modelSection(row, 'data-mo-image-input-settings');
   assert.ok(input, 'ComfyUI 的「输入设置」折叠区在');
   const inputRow = collect(input, (item) => item.type === 'summary')[0];
   assert.match(text(inputRow).join(''), /输入设置/);
-  assert.equal(collect(inputRow, (item) => item.props['data-lock-key'] === 'prompt')[0].props['aria-pressed'], 'false',
-    'ComfyUI 的输入参数不锁');
+  const inputLock = collect(inputRow, (item) => item.props['data-lock-key'] === 'prompt')[0];
+  assert.equal(inputLock.props['aria-pressed'], 'true');
   const textarea = collect(input, (item) => item.type === 'textarea' && item.props['data-param-workflow']);
   assert.ok(textarea.length, '工作流编辑器还在');
-  assert.notEqual(textarea[0].props.disabled, true, '工作流编辑器可用');
+  assert.equal(textarea[0].props.disabled, true, '工作流编辑器默认锁定');
   const output = modelSection(row, 'data-mo-image-output-settings');
   assert.ok(output);
   assert.equal(output.props.open, undefined);
@@ -2401,9 +2412,14 @@ test('预设来源的 ComfyUI 输入默认可改，模型返回覆盖默认锁�
   lock.props.onClick({ preventDefault() {}, stopPropagation() {} });
   const unlocked = modelSection(renderForm(client, provider), 'data-mo-image-output-settings');
   assert.ok(collect(unlocked, (item) => item.props['data-mo-image-output-preset']).every((item) => !item.props.disabled));
+  const currentInput = modelSection(renderForm(client, provider), 'data-mo-image-input-settings');
+  assert.equal(collect(currentInput, (item) => item.props['data-param-workflow'] === 'input')[0].props.disabled, true);
+  inputLock.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  const unlockedInput = modelSection(renderForm(client, provider), 'data-mo-image-input-settings');
+  assert.equal(collect(unlockedInput, (item) => item.props['data-param-workflow'] === 'input')[0].props.disabled, false);
 });
 
-test('自配的 ComfyUI 才给「输出设置」：不锁，选完就回显', () => {
+test('自配的 ComfyUI 输出设置不锁，选完就回显', () => {
   const client = loadClient({ preserveFormState: true });
   client.setCatalog();
   // 没有预设来源（自己填的地址）：返回格式归用户自己，锁默认不上。
@@ -2422,9 +2438,7 @@ test('自配的 ComfyUI 才给「输出设置」：不锁，选完就回显', ()
   assert.equal(select(render()).props.value, 'binary', '选过的值回显');
 });
 
-test('两行结构只在自配来源下存在：输入设置与输出设置同一行、同一份样式', () => {
-  // 预设来源只剩「输入设置」那一块（输出设置没有入口，见上一条），所以两行的对齐关系
-  // 在自配来源上验证——那里两块都在。
+test('自配来源输入设置与输出设置复用同一行结构与样式', () => {
   const cases = [
     { label: 'ComfyUI', adapter: 'comfyui', baseUrl: 'http://127.0.0.1:8188', model: 'flux.safetensors' },
     { label: 'A1111', adapter: 'a1111', baseUrl: 'http://127.0.0.1:7860', model: 'sdxl.safetensors' }

@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  PROVIDER_PRESETS, LOCAL_PRESETS, resolveAdapter, listAdapters, prepareGenerate
+  PROVIDER_PRESETS, LOCAL_PRESETS, resolveAdapter, listAdapters, prepareGenerate, sizeRuleFor, qualityOptionsFor
 } from '../lib/adapters.js';
 import { applyFields, multipartFields, promptParts, resolveFields } from '../lib/field-templates.js';
-import { FIELD_RULES, detectFieldRule } from '../lib/model-rules.js';
+import { FIELD_RULES, detectFieldRule, detectQualityRule, detectConstantRule } from '../lib/model-rules.js';
 
 /*
  * 内置提供商 / 本地部署预设的字段模板（docs/…/2026-11-16-model-size-quality-rules.md 任务 6'、7'）。
