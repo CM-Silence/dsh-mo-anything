@@ -1,0 +1,4 @@
+{
+  "ffmpeg": { "bytes": 8656728, "sha256": "464011410f9a47e4bd964ea5452756012f74a3a0b3268549e30e20c9eadadf7a" },
+  "ffprobe": { "bytes": 8479464, "sha256": "5c13f47324f4188cb018f9ed24aa85f3e21329448c1dc196ad76b5a81d79d2dc" }
+}

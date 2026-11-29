@@ -42,7 +42,10 @@ function fakeContext(tools, listeners) {
   const fake = {
     effect(fn) { const disposer = fn(); return typeof disposer === 'function' ? disposer : () => {}; },
     inject(_deps, callback) { callback(fake); },
-    on(name, listener) { listeners.set(name, listener); },
+    on(name, listener) {
+      const previous = listeners.get(name);
+      listeners.set(name, previous ? (...args) => { previous(...args); listener(...args); } : listener);
+    },
     tools: { register(def) { tools.push(def); return () => {}; }, guard() { return () => {}; } },
     webServer: { register(route) { return () => route; }, getOrigin() { return 'http://127.0.0.1:1'; } },
     get(name) {

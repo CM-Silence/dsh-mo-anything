@@ -9,3 +9,12 @@
 *.csv text eol=lf
 *.yml text eol=lf
 *.md text eol=lf
+
+audio-models/**/*.onnx binary
+audio-models/**/*.onnx.gz.* binary
+vendor/ffmpeg/**/*.exe binary
+vendor/ffmpeg/**/*.dll binary
+vendor/ffmpeg/**/*.gz binary
+vendor/ffmpeg/**/*.xz binary
+vendor/ffmpeg/**/*.zst binary
+vendor/ffmpeg/**/*.sh text eol=lf

@@ -57,7 +57,7 @@ test('apply registers tools, the prompt section and runtime skills', async (t) =
   assert.equal(status.key.source, 'config');
   assert.equal(status.capabilities.maxRefs, 16);
 
-  assert.equal(tools.length, 6);
+  assert.equal(tools.length, 8);
   const generate = tools.find((tool) => tool.name === 'mo_image_generate');
   const edit = tools.find((tool) => tool.name === 'mo_image_edit');
   const settings = tools.find((tool) => tool.name === 'mo_image_settings');

@@ -1,0 +1,8 @@
+{
+  "sha256": "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d",
+  "bytes": 130672026,
+  "parts": [
+    "base-decoder.int8.onnx.gz.01",
+    "base-decoder.int8.onnx.gz.02"
+  ]
+}

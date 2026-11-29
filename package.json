@@ -21,6 +21,8 @@
     "locale",
     "scripts",
     "skills",
+    "audio-models",
+    "vendor/ffmpeg",
     "icon.png",
     "cordis.patch.yml",
     "CHANGELOG.md",
@@ -48,6 +50,9 @@
   ],
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.0.5"
+  },
+  "optionalDependencies": {
+    "sherpa-onnx-node": "1.13.8"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
