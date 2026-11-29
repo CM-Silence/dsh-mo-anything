@@ -2280,8 +2280,9 @@ test('一键配置/自动检测改字段路径时跳过上锁的行', () => {
     }
   };
   const result = api.__test.mergeRuleResult(provider, modelOptions, entries, {});
-  const rows = result.modelOptions['Qwen/Qwen-Image'].params;
+  const { params: rows, fields } = result.modelOptions['Qwen/Qwen-Image'];
   assert.equal(rows.find((row) => row.role === 'model').name, 'old_model', '上锁的行不被改写');
+  assert.equal(fields.model, undefined, '上锁的行对应的请求字段也不被改写');
   assert.equal(rows.find((row) => row.role === 'negative').name, 'new_negative', '没锁的行照旧同步');
 });
 
@@ -2466,12 +2467,24 @@ test('整块上锁：框内控件与增删按钮全部禁用，解锁后恢复',
     assert.equal(control.props.disabled, true, '上锁后框里每个控件都禁用');
   }
   assert.equal(addParamButton(opened).props.disabled, true, '新增按钮也禁用');
-  // 模型框跟着「常规」的整块锁一起锁：它也是这四个逻辑字段之一。
-  for (const control of findAll(modelBox(opened), (node) => ['input', 'button'].includes(node.type))) {
-    assert.equal(control.props.disabled, true, '上锁后模型框里的控件也禁用');
+  for (const control of findAll(commonBox(opened), (node) => node.props['data-param-field'] === 'lock')) {
+    assert.equal(control.props['aria-pressed'], 'true', '常规方框的锁传到每一行');
   }
+  assert.equal(modelNameInput(opened).props.disabled, false, '常规方框不影响模型方框');
 
-  lock.props.onClick(fakeEvent());
+  const input = () => settingsSection(harness.renderRoot(), 'data-mo-image-input-settings');
+  const master = () => findAll(input(), (node) => 'data-mo-image-params-lock' in node.props)[0];
+  master().props.onClick(fakeEvent());
+  for (const control of findAll(input(), (node) => node.props['data-lock-key'] || node.props['data-param-field'] === 'lock')) {
+    assert.equal(control.props['aria-pressed'], 'true', '总锁传到所有方框和参数');
+    assert.equal(control.props.disabled, true, '总锁锁定时子锁不可操作');
+  }
+  assert.equal(modelNameInput(harness.renderRoot()).props.disabled, true);
+  master().props.onClick(fakeEvent());
+
+  opened = harness.renderRoot();
+  assert.equal(paramLock(opened, 'prompt').props['aria-pressed'], 'true', '解开总锁后保留单独设置的方框锁');
+  paramLock(opened, 'prompt').props.onClick(fakeEvent());
   opened = harness.renderRoot();
   assert.equal(paramLock(opened, 'prompt').props['aria-pressed'], 'false');
   for (const row of commonRows(opened)) {

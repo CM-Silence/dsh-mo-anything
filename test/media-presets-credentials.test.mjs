@@ -80,6 +80,22 @@ test('Tencent Cloud speech signs the exact body it sends', async () => {
   assert.match(JSON.parse(run.calls[0].raw).SessionId, /^[0-9a-f-]{36}$/);
 });
 
+test('Tencent Cloud uses the default or configured voice list for emotion', async () => {
+  const prompt = '等等……我在这儿。';
+  const override = { mode: 'voices', voices: ['101001'] };
+  for (const [voice, emotion, speechDelivery] of [
+    ['601008', 'sad'], ['101001', undefined], ['601008', undefined, override], ['101001', 'sad', override]
+  ]) {
+    const run = mockedProvider('tencent-tts', [Response.json({ Response: { Audio: base64('tencent bytes') } })], {
+      credentials: { secretId: 'AKIDtest' }, prompt, speechDelivery, options: { voice, emotion: 'sad' }
+    });
+    await run.result;
+    const payload = JSON.parse(run.calls[0].raw);
+    assert.equal(payload.Text, prompt);
+    assert.equal(payload.EmotionCategory, emotion);
+  }
+});
+
 test('Tencent Cloud speech reports Response.Error instead of returning empty audio', async () => {
   const run = mockedProvider('tencent-tts', [Response.json({
     Response: { Error: { Code: 'FailedOperation.ServiceIsolate', Message: 'not activated' } }

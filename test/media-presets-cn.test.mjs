@@ -129,6 +129,11 @@ test('Ark Seedance reports the 404 stage and recognized error code without discl
   ]);
   await assert.rejects(missingTask.result, /任务查询失败.*HTTP 404.*任务 ID/);
   assert.equal(missingTask.calls.length, 2);
+
+  const other = mockedProvider('seedance-ark', [Response.json({
+    error: { code: 'InvalidParameter', message: 'duration is invalid' }
+  }, { status: 400 })]);
+  await assert.rejects(other.result, /HTTP 400.*InvalidParameter.*duration is invalid/);
 });
 
 test('Ark Seedance 2.0 uses its own duration range without changing 2.5 defaults', async () => {
@@ -316,6 +321,16 @@ test('Doubao V3 collects the audio frames of an SSE stream', async () => {
       audio_params: { format: 'mp3', sample_rate: 24000, speech_rate: 0, loudness_rate: 0 }
     }
   });
+});
+
+test('Doubao TTS 2.0 keeps speech direction outside the text sent over SSE', async () => {
+  const prompt = '等等……我回来了！';
+  const style = '带着惊喜，但不要太快';
+  const sse = 'data: {"code":0,"data":"YXVkaW8="}\n\ndata: {"code":20000000}\n';
+  const run = mockedProvider('doubao-tts-v3', [new Response(sse)], { prompt, options: { style } });
+  await run.result;
+  assert.equal(run.calls[0].body.req_params.text, prompt);
+  assert.deepEqual(JSON.parse(run.calls[0].body.req_params.additions), { context_texts: [style] });
 });
 
 test('Doubao V3 reports the failure code carried inside the stream', async () => {

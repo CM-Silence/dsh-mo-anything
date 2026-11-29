@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mediaOptions } from '../lib/media-config.js';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createMediaConfigStore, mediaModelOptions, mediaOptions } from '../lib/media-config.js';
 import { generateMedia, MEDIA_PRESETS, listMediaModels, mediaAudioType, mediaModelIdOf, mediaOptionSpec, videoImageModes, validMediaPath } from '../lib/media-providers.js';
 
 function mockedProvider(providerId, responses, args = {}) {
@@ -24,6 +27,44 @@ const video = () => new Response('video bytes', { headers: { 'Content-Type': 'vi
 const miniMaxAudio = () => Response.json({ data: { audio: 'aabb' }, base_resp: { status_code: 0 } });
 const googleOutput = (type, content) => Response.json({
   steps: [{ type: 'model_output', content: [{ type, ...content }] }]
+});
+
+test('saved custom reference names emit typed media values without request-template placeholders', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'mo-reference-fields-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = createMediaConfigStore({ directory, credentials: () => undefined, log: () => {} });
+  const audioUrl = 'https://assets.test/sample.wav';
+  const imageUrl = 'https://assets.test/cover.png';
+  const videoUrl = 'https://assets.test/guide.mp4';
+  const cases = [
+    ['audio', { locked: { audio: false }, referenceFields: { audio: { name: 'source_audio', multiple: true } } },
+      { audios: [audioUrl] }, { source_audio: [audioUrl] }, audio],
+    ['video', { locked: { image: true, video: false }, imageInput: 'url', videoInput: 'url',
+      referenceFields: { image: { name: 'poster' }, video: { name: 'clips', multiple: true } } },
+      { images: [{ url: imageUrl }], videos: [{ url: videoUrl }] }, { poster: imageUrl, clips: [videoUrl] }, video]
+  ];
+  for (const [kind, entry, media, expected, response] of cases) {
+    const protocol = 'custom-' + kind;
+    const model = 'test-model';
+    const provider = { id: kind, protocol, baseUrl: 'https://gateway.test', models: [model],
+      request: { path: '/generate', body: '{"prompt":"{{prompt}}"}', responseType: 'binary' }, modelOptions: { [model]: entry } };
+    await store.save(kind, { providers: [provider], active: { providerId: kind, model } });
+    const { providers: [saved] } = (await store.get())[kind];
+    assert.deepEqual(saved.modelOptions[model].locked, entry.locked);
+    const run = mockedProvider(protocol, [response()], { model, baseUrl: provider.baseUrl, ...mediaModelOptions(saved, model), ...media });
+    await run.result;
+    assert.deepEqual(run.calls[0].body, { prompt: 'Test prompt', ...expected });
+  }
+});
+
+test('a configurable audio preset forwards the configured URL field on its generation request', async () => {
+  const url = 'https://assets.test/example.wav';
+  const run = mockedProvider('openai-compatible-speech', [audio()], {
+    model: 'custom-tts', baseUrl: 'https://gateway.test', audios: [url], referenceFields: { audio: { name: 'guide' } }
+  });
+  await run.result;
+  assert.equal(run.calls[0].body.guide, url);
+  assert.equal(run.calls[0].body.input, 'Test prompt');
 });
 
 test('ComfyUI audio and video submit the saved workflow and download the requested media type', async () => {
@@ -268,6 +309,7 @@ test('MiniMax decodes hex audio and chooses instrumental or lyric generation fro
   assert.deepEqual(await speech.result, { bytes: Buffer.from('aabb', 'hex'), extension: 'wav', contentType: 'audio/wav' });
   assert.equal(speech.calls[0].url, 'https://api.minimax.io/v1/t2a_v2');
   assert.equal(speech.calls[0].body.voice_setting.speed, 1.2);
+  assert.equal(Object.hasOwn(speech.calls[0].body.voice_setting, 'emotion'), false);
 
   const instrumental = mockedProvider('minimax-music', [miniMaxAudio()], { options: { instrumental: true } });
   await instrumental.result;
@@ -283,6 +325,19 @@ test('MiniMax decodes hex audio and chooses instrumental or lyric generation fro
   await lyrics.result;
   assert.equal(lyrics.calls[0].body.lyrics, 'A song of the sea');
   assert.equal(lyrics.calls[0].body.lyrics_optimizer, false);
+});
+
+test('MiniMax 2.8 sends a supported emotion separately from the exact transcript', async () => {
+  const prompt = '等等……\n我在这儿。';
+  const speech = mockedProvider('minimax-speech', [miniMaxAudio()], {
+    model: 'gateway/speech-2.8-turbo@latest', prompt, options: { emotion: 'sad' }
+  });
+  await speech.result;
+  assert.equal(speech.calls[0].body.text, prompt);
+  assert.equal(speech.calls[0].body.voice_setting.emotion, 'sad');
+  const invalid = mockedProvider('minimax-speech', [], { options: { emotion: 'whisper' } });
+  await assert.rejects(invalid.result, /Invalid media option: emotion/);
+  assert.equal(invalid.calls.length, 0);
 });
 
 test('Google speech uses Interactions and returns its WAV data', async () => {
@@ -513,7 +568,28 @@ test('invalid inputs and oversized or credential-bearing responses fail before o
   await assert.rejects(mockedProvider('elevenlabs', [oversized]).result, /exceeds 32 MiB/);
 
   const failure = new Response('The key test-secret is invalid.', { status: 401 });
-  await assert.rejects(mockedProvider('elevenlabs', [failure]).result, { message: 'Media provider failed (HTTP 401)' });
+  await assert.rejects(mockedProvider('elevenlabs', [failure]).result, {
+    status: 401, message: 'Media provider failed (HTTP 401): The key [redacted] is invalid.'
+  });
+});
+
+test('media submission and polling preserve upstream error codes and messages', async () => {
+  for (const polling of [false, true]) {
+    const failure = Response.json({ error: { code: 1214, message: 'duration 参数非法' } }, { status: 400 });
+    const run = mockedProvider('zhipu-video', [...(polling ? [Response.json({ id: 'task' })] : []), failure]);
+    await assert.rejects(run.result, {
+      status: 400, upstreamCode: '1214', message: 'Media provider failed (HTTP 400): [1214] duration 参数非法'
+    });
+    assert.deepEqual(run.calls.map(({ method }) => method), polling ? ['POST', 'GET'] : ['POST']);
+  }
+});
+
+test('media fallback skips HTML, oversized bodies and empty responses', async () => {
+  for (const body of ['<!doctype html><html>private gateway details</html>', 'x'.repeat(128 * 1024 + 1), null]) {
+    const run = mockedProvider('zhipu-video', [new Response(body, { status: 502 })]);
+    await assert.rejects(run.result, { status: 502, message: 'Media provider failed (HTTP 502)' });
+    assert.equal(run.calls.length, 1);
+  }
 });
 
 test('binary generation can stream a bounded response', async () => {

@@ -46,7 +46,7 @@ test('official OpenRouter migrates the old FLUX.2 ID and preserves model setting
     id: 'p1', name: 'OpenRouter', adapter: 'openrouter-images',
     baseUrl: 'https://openrouter.ai/api/v1', models: [old, current],
     names: { [old]: 'FLUX.2 Pro' },
-    modelOptions: { [old]: { size: { mode: 'aspect' } }, [current]: { locked: { size: true } } }
+    modelOptions: { [old]: { size: { mode: 'aspect' } }, [current]: { locked: { size: true, input: true } } }
   };
   const active = { providerId: 'p1', model: old };
   const config = normalizeConfig({ providers: [provider], active });
@@ -55,6 +55,7 @@ test('official OpenRouter migrates the old FLUX.2 ID and preserves model setting
   assert.equal(config.providers[0].names[current], 'FLUX.2 Pro');
   assert.equal(config.providers[0].modelOptions[current].size.mode, 'aspect');
   assert.equal(config.providers[0].modelOptions[current].locked.size, true);
+  assert.equal(config.providers[0].modelOptions[current].locked.input, true);
   assert.deepEqual(normalizeConfig(config), config);
 
   const gateway = normalizeConfig({ providers: [{ ...provider, baseUrl: 'https://gateway.test/v1' }], active });

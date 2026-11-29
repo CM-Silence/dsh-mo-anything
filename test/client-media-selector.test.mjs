@@ -625,8 +625,9 @@ test('video setup exposes the local workflow and custom API editors through the 
   const panel = () => list(form(), (node) => 'data-mo-image-input-settings' in node.props)[0];
   const reference = list(panel(), (node) => node.props['data-param-box'] === 'image')[0];
   assert.equal(reference.type, 'div');
-  assert.equal(labeled('参考图输入').props.value, 'none');
-  change(labeled('参考图输入'), 'data-url');
+  assert.equal(labeled('参考图输入'), undefined);
+  labeled('支持参考图').props.onChange({ target: { checked: true } });
+  assert.equal(labeled('参考图输入').props.value, 'data-url');
   const inherited = list(panel(), (node) => node.props['data-param-field'] === 'default')[0];
   assert.equal(inherited.props.disabled, true);
   await button(form(), '一键配置所有模型').props.onClick();
@@ -895,6 +896,14 @@ test('preset models share the input/output sections and apply defaults without o
     assert.equal(output().props['data-mo-image-output-settings'], modelId);
     const inputLock = () => list(input().children[0], (node) => 'data-mo-image-params-lock' in node.props)[0];
     const outputLock = () => list(output().children[0], (node) => node.props['data-lock-key'] === 'operations')[0];
+    const inputBox = (name) => list(input(), (node) => node.props['data-param-box'] === name)[0];
+    const boxLock = (name, key = name) => list(inputBox(name).children[0], (node) => node.props['data-lock-key'] === key)[0];
+    for (const box of list(input(), (node) => node.props['data-param-box'])) {
+      const [lock] = list(box.children[0], (node) => node.props['data-lock-key']);
+      assert.ok(lock, box.props['data-param-box']);
+      assert.equal(lock.props['aria-pressed'], 'true');
+      assert.equal(lock.props.disabled, true);
+    }
     assert.equal(inputLock().props['aria-pressed'], 'true');
     assert.equal(outputLock().props['aria-pressed'], 'true');
     assert.equal(button(input().children[0], '一键配置').props.disabled, true);
@@ -902,7 +911,14 @@ test('preset models share the input/output sections and apply defaults without o
     assert.match(text(settings(kind)), /都上锁了/);
     inputLock().props.onClick();
     outputLock().props.onClick();
-    const inputBox = (name) => list(input(), (node) => node.props['data-param-box'] === name)[0];
+    const commonRows = () => list(inputBox('common'), (node) => node.props['data-param-field'] === 'lock');
+    assert.ok(commonRows().length);
+    boxLock('common').props.onClick();
+    assert.ok(commonRows().every(({ props }) => props['aria-pressed'] === 'true' && props.disabled));
+    assert.equal(boxLock('model').props['aria-pressed'], 'false');
+    assert.equal(boxLock('model').props.disabled, false);
+    boxLock('common').props.onClick();
+    assert.ok(commonRows().every(({ props }) => props['aria-pressed'] === 'false' && !props.disabled));
     const modelName = list(inputBox('model'), (node) => 'data-media-model-id' in node.props)[0];
     assert.ok(modelName);
     assert.equal(modelName.props.value ?? text(modelName), modelId);
@@ -916,7 +932,14 @@ test('preset models share the input/output sections and apply defaults without o
       assert.equal(inputBox('enum:quality'), undefined);
       const reference = inputBox('audio-reference');
       assert.match(text(reference), /参考音频/);
-      assert.match(text(reference), /不支持/);
+      const audioCheckbox = () => list(inputBox('audio-reference'), (node) => node.props['aria-label'] === '支持参考音频')[0];
+      assert.equal(audioCheckbox().props.checked, false);
+      assert.equal(audioCheckbox().props.disabled, false);
+      assert.equal(list(reference, (node) => node.props['aria-label'] === '参数名').length, 0);
+      boxLock('enum:format').props.onClick();
+      assert.ok(list(format(), (node) => node.props.type === 'radio').every(({ props }) => props.disabled));
+      assert.equal(boxLock('enum:voice').props['aria-pressed'], 'false');
+      boxLock('enum:format').props.onClick();
       assert.equal(list(format(), (node) => node.props.type === 'radio')[0].props.checked, true);
       list(format(), (node) => node.props.type === 'radio')[1].props.onChange();
     } else {
@@ -925,7 +948,12 @@ test('preset models share the input/output sections and apply defaults without o
       assert.equal(inputBox('enum:quality'), undefined);
       const ratio = list(size, (node) => node.props['data-param-box'] === 'enum:ratio')[0];
       assert.ok(list(size, (node) => node.props['data-param-box'] === 'enum:resolution')[0]);
-      assert.match(text(inputBox('image')), /不支持/);
+      boxLock('size').props.onClick();
+      assert.equal(boxLock('enum:ratio').props['aria-pressed'], 'true');
+      assert.equal(boxLock('enum:ratio').props.disabled, true);
+      assert.equal(boxLock('enum:resolution').props['aria-pressed'], 'true');
+      boxLock('size').props.onClick();
+      assert.equal(list(inputBox('image'), (node) => node.props['aria-label'] === '支持参考图')[0].props.checked, false);
       assert.equal(list(input(), (node) => node.props['data-param-box'] === 'enum:duration').length, 0);
       assert.equal(list(input(), (node) => node.props['aria-label'] === '时长（秒）')[0].props.type, 'number');
       list(ratio, (node) => node.props.type === 'radio')[1].props.onChange();
@@ -966,6 +994,8 @@ test('preset common rows share image actions and row locks survive one-click con
   assert.equal(find('删除参数 1'), undefined);
   assert.equal(find('参数名 2').props.value, 'duration');
   find('锁定该键 2').props.onClick();
+  const size = list(view(), (node) => node.props['data-param-box'] === 'size')[0];
+  list(size, (node) => node.props['data-lock-key'] === 'size')[0].props.onClick();
   await button(view(), '一键配置所有模型').props.onClick();
   assert.equal(find('锁定该键 2').props['aria-pressed'], 'true');
   find('暴露 2').props.onClick();
@@ -978,7 +1008,9 @@ test('preset common rows share image actions and row locks survive one-click con
   const entry = writes[0].config.providers[0].modelOptions[model];
   assert.deepEqual(entry.hiddenParams, ['duration']);
   assert.deepEqual(entry.lockedParams, []);
+  assert.deepEqual(entry.locked, { input: false, size: true });
   assert.equal(Object.hasOwn(entry.options, 'duration'), false);
+  assert.equal(Object.hasOwn(entry.options, 'ratio'), false);
 });
 
 test('ComfyUI audio and video catalogs fetch live models and parse individual workflows', async () => {
@@ -1225,6 +1257,25 @@ test('the preset model chooser restores built-in models without calling the remo
   assert.equal(discoveries.length, 0);
 });
 
+for (const codexSelector of [false, true]) {
+  test('the ' + (codexSelector ? 'Codex' : 'native') + ' picker omits automatic speech delivery controls', async () => {
+    const model = 'seed-tts-2.0';
+    const audioConfig = {
+      providers: [{ id: 'doubao', presetId: 'doubao-tts-v3', models: [model] }],
+      active: { providerId: 'doubao', model }
+    };
+    const { seat } = loadClient({ audioConfig, codexSelector });
+    seat();
+    await tick();
+    trigger(seat()).props.onClick();
+    button(seat(), '音频').props.onClick();
+    if (codexSelector) list(seat(), (node) => node.props['aria-label'] === '其他设置')[0].props.onClick();
+    else button(seat(), '音频配置').props.onClick();
+    assert.ok(button(seat(), '音色'));
+    assert.doesNotMatch(text(seat()), /说话风格/);
+  });
+}
+
 test('speech controls label the neutral level and display manual values as saved', async () => {
   const model = 'seed-tts-2.0';
   const audioConfig = {
@@ -1296,18 +1347,32 @@ test('open voice mappings are editable defaults and the picker saves the real vo
   button(page(), '编辑').props.onClick();
   list(page(), (node) => node.props['aria-label'] === '模型选项 1')[0].props.onClick({ currentTarget: { focus() {} } });
   list(page(), (node) => 'data-mo-image-params-lock' in node.props)[0].props.onClick();
-  const box = () => list(page(), (node) => node.props['data-param-box'] === 'enum:voice')[0];
+  const voiceBox = () => list(page(), (node) => node.props['data-param-box'] === 'enum:voice')[0];
+  const speechBox = () => list(page(), (node) => node.props['data-param-box'] === 'speech-delivery')[0];
+  const preset = () => list(speechBox(), (node) => node.props['aria-label'] === '语气预设')[0];
+  const checks = () => list(speechBox(), (node) => 'data-speech-voice' in node.props);
+  const box = voiceBox;
   assert.ok(box());
+  assert.match(text(preset()), /跟随预设（台词内标签）/);
+  assert.equal(checks().length, 0);
+  preset().props.onChange({ target: { value: 'voices' } });
+  assert.equal(checks().length, 1);
+  assert.equal(checks()[0].props.checked, false);
   button(box(), '添加选项').props.onClick();
   const control = (label) => list(box(), (node) => node.props['aria-label'] === label)[0];
   control('值 2').props.onChange({ target: { value: 'my_voice_id' } });
   control('选项名 2').props.onChange({ target: { value: '主旁白' } });
   control('是否默认 2').props.onChange();
   assert.equal(control('是否默认 2').props.checked, true);
+  const customVoice = () => checks().find((node) => node.props['data-speech-voice'] === 'my_voice_id');
+  assert.equal(customVoice().props['aria-label'], '支持语气 · 主旁白');
+  customVoice().props.onChange({ target: { checked: true } });
+  assert.equal(customVoice().props.checked, true);
   await list(page(), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
   const entry = writes[0].config.providers[0].modelOptions.eleven_v4;
   assert.deepEqual(entry.optionMappings.voice, [{ value: 'my_voice_id', label: '主旁白' }]);
   assert.equal(entry.options.voice, 'my_voice_id');
+  assert.deepEqual(entry.speechDelivery, { mode: 'voices', voices: ['my_voice_id'] });
 
   trigger(seat()).props.onClick();
   button(seat(), '音频').props.onClick();
@@ -1317,6 +1382,34 @@ test('open voice mappings are editable defaults and the picker saves the real vo
   const voicePicker = list(seat(), (node) => node.type === 'select' && node.props['aria-label'] === '音色')[0];
   assert.equal(voicePicker.props.value, 'my_voice_id');
   assert.equal(text(list(voicePicker, (node) => node.props.value === 'my_voice_id' && node.type === 'option')[0]), '主旁白');
+});
+
+test('Tencent speech presets display the model voice rows and respect the input lock', async () => {
+  const model = 'TextToVoice';
+  const provider = { id: 'tencent', protocol: 'tencent-tts', presetId: 'tencent-tts', models: [model] };
+  const { settings } = loadClient({ audioConfig: { providers: [provider], active: { providerId: provider.id, model } } });
+  const page = () => settings('audio');
+  page();
+  await tick();
+  button(page(), '编辑').props.onClick();
+  list(page(), (node) => node.props['aria-label'] === '模型选项 1')[0].props.onClick({ currentTarget: { focus() {} } });
+  const input = () => list(page(), (node) => 'data-mo-image-input-settings' in node.props)[0];
+  const delivery = () => list(input(), (node) => node.props['data-param-box'] === 'speech-delivery')[0];
+  const preset = () => list(delivery(), (node) => node.props['aria-label'] === '语气预设')[0];
+  const checks = () => list(delivery(), (node) => 'data-speech-voice' in node.props);
+  assert.match(text(preset()), /跟随预设（仅指定音色支持）/);
+  assert.equal(preset().props.disabled, true);
+  assert.deepEqual(checks().filter((node) => node.props.checked).map((node) => node.props['data-speech-voice']), ['601008']);
+  assert.ok(checks().every((node) => node.props.disabled));
+  assert.equal(list(input(), (node) => node.props['data-param-box'] === 'enum:emotion').length, 1);
+  assert.equal(list(delivery(), (node) => node.props['data-param-box'] === 'enum:emotion').length, 1);
+  list(page(), (node) => 'data-mo-image-params-lock' in node.props)[0].props.onClick();
+  assert.equal(preset().props.disabled, false);
+  preset().props.onChange({ target: { value: 'none' } });
+  assert.equal(checks().length, 0);
+  assert.equal(list(delivery(), (node) => node.props['data-param-box'] === 'enum:emotion').length, 0);
+  preset().props.onChange({ target: { value: '' } });
+  assert.equal(checks().length, MEDIA_PRESETS['tencent-tts'].options.voice.choices.length);
 });
 
 test('fixed enum choices support deletion, default fallback, restoration, and locks', async () => {

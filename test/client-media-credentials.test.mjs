@@ -217,17 +217,153 @@ test('video model options inherit preset image formats and save custom overrides
     request: { path: '/video', body: '{"reference":"{{image}}"}', responseType: 'binary', format: 'mp4' }
   }) };
   expandModel(custom.render(customProps));
-  const panel = list(custom.render(customProps), (node) => 'data-mo-image-input-settings' in node.props)[0];
-  const customInput = input(panel);
-  assert.equal(customInput.props.value, 'none');
+  assert.equal(input(custom.render(customProps)), undefined);
+  const supported = list(custom.render(customProps), (node) => node.props['aria-label'] === 'form.imageSupported')[0];
+  assert.equal(supported.props.checked, false);
+  assert.equal(supported.props.disabled, false);
+  supported.props.onChange({ target: { checked: true } });
+  const customInput = input(custom.render(customProps));
+  assert.equal(customInput.props.value, 'data-url');
   assert.equal(customInput.props.disabled, false);
   customInput.props.onChange({ target: { value: 'json' } });
   const editor = list(custom.render(customProps), (node) => node.props['aria-label'] === 'media.referenceInput.json')[0];
   assert.equal(editor.type, 'textarea');
-  assert.deepEqual(JSON.parse(editor.props.placeholder), { image_url: '{{image_data_url}}' });
+  assert.deepEqual(JSON.parse(editor.props.value), { image: '{{image_data_url}}' });
   editor.props.onChange({ target: { value: '{"image":"{{image_base64}}"}' } });
   list(custom.render(customProps), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
   assert.equal(saved.modelOptions.first.imageInput, 'json');
   assert.equal(saved.modelOptions.first.imageInputJson, '{"image":"{{image_base64}}"}');
   assert.equal(saved.modelOptions.second, undefined);
+});
+
+test('preset references use canonical model capabilities and unlock independently', () => {
+  const { render } = loadClient();
+  const first = 'gateway/seedance2_5@20261128';
+  const second = 'seedance2_5_flash';
+  const preset = {
+    ...MEDIA_PRESETS['runway-seedance'],
+    videoReferences: {
+      seedance2_5: { maxCount: 10, supportsLocal: true, acceptsRunwayUri: true, httpsOnly: true,
+        imageModes: ['reference'], minSeconds: 1, maxSeconds: 8, formats: ['mp4'] }
+    }
+  };
+  let saved;
+  const props = {
+    kind: 'video', presets: [preset], provider: providerOf(preset.id, { models: [first, second] }),
+    onSave: (value) => { saved = value; }
+  };
+  const openModel = (index) => list(render(props), (node) => node.props['aria-label'] === 'form.modelOptions ' + index)[0]
+    .props.onClick({ currentTarget: { focus() {} } });
+  const box = () => list(render(props), (node) => node.props['data-param-box'] === 'video')[0];
+  const enable = () => list(box(), (node) => node.props['aria-label'] === 'media.videoReference.enabled')[0];
+  const videoLock = () => list(box(), (node) => node.props['data-lock-key'] === 'video')[0];
+  const name = () => list(box(), (node) => node.props['aria-label'] === 'form.paramName')[0];
+
+  openModel(1);
+  assert.equal(enable().props.checked, true);
+  assert.equal(enable().props.disabled, true);
+  assert.match(text(box()), /media\.videoReference\.maxCount\s+10/);
+  assert.match(text(box()), /media\.videoReference\.duration\s+1–8/);
+  assert.match(text(box()), /media\.videoReference\.https \/ media\.videoReference\.local \/ runway:\/\//);
+  assert.match(text(box()), /media\.videoReference\.imageModes\s+media\.referenceInput\.guidance/);
+  assert.equal(name().props.disabled, true);
+  assert.equal(name().props.placeholder, 'referenceVideos');
+  assert.equal(videoLock().props.disabled, true);
+  list(render(props), (node) => 'data-mo-image-params-lock' in node.props)[0].props.onClick();
+  assert.equal(videoLock().props['aria-pressed'], 'false');
+  videoLock().props.onClick();
+  assert.equal(enable().props.disabled, true);
+  videoLock().props.onClick();
+  assert.equal(enable().props.disabled, false);
+  name().props.onChange({ target: { value: 'source_clips' } });
+  enable().props.onChange({ target: { checked: false } });
+  assert.equal(enable().props.checked, false);
+  assert.equal(name(), undefined);
+  assert.doesNotMatch(text(box()), /media\.videoReference\.(?:maxCount|sources|duration)/);
+  enable().props.onChange({ target: { checked: true } });
+  assert.equal(name().props.value, 'source_clips');
+  enable().props.onChange({ target: { checked: false } });
+  list(render(props), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  assert.equal(saved.modelOptions[first].locked.input, false);
+  assert.equal(saved.modelOptions[first].locked.video, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.modelOptions[first].referenceFields)), { video: { name: 'source_clips' } });
+  assert.equal(saved.modelOptions[first].referenceEnabled.video, false);
+  assert.equal(saved.modelOptions[first].imageInput, undefined);
+
+  openModel(2);
+  assert.equal(enable().props.checked, false);
+  assert.equal(enable().props.disabled, true);
+  assert.equal(name(), undefined);
+});
+
+test('native reference video lists the actual provider resource schemes and required images', () => {
+  const videoBox = (id, model) => {
+    const { render } = loadClient();
+    const props = { kind: 'video', provider: providerOf(id, { models: [model] }) };
+    list(render(props), (node) => node.props['aria-label'] === 'form.modelOptions 1')[0]
+      .props.onClick({ currentTarget: { focus() {} } });
+    return list(render(props), (node) => node.props['data-param-box'] === 'video')[0];
+  };
+  assert.match(text(videoBox('seedance-ark', 'doubao-seedance-2-5-260628')), /asset:\/\//);
+  assert.match(text(videoBox('minimax-video', 'MiniMax-H3')), /mm_file:\/\//);
+  assert.match(text(videoBox('runway-seedance', 'seedance2_5')), /runway:\/\//);
+  assert.match(text(videoBox('kling', 'kling-2.6')), /media\.videoReference\.requiredImages\s+1/);
+});
+
+test('preset audio unlocks to a checkbox, then shows name, encoding and value shape', () => {
+  const { render } = loadClient();
+  const model = 'eleven_multilingual_v2';
+  let saved;
+  const props = { kind: 'audio', provider: providerOf('elevenlabs', { models: [model] }), onSave: (value) => { saved = value; } };
+  list(render(props), (node) => node.props['aria-label'] === 'form.modelOptions 1')[0].props.onClick({ currentTarget: { focus() {} } });
+  const box = () => list(render(props), (node) => node.props['data-param-box'] === 'audio-reference')[0];
+  const control = (label) => list(box(), (node) => node.props['aria-label'] === label)[0];
+  const enable = () => control('media.referenceAudio.enabled');
+  assert.equal(enable().props.disabled, true);
+  assert.equal(enable().props.checked, false);
+  const lock = () => list(box(), (node) => node.props['data-lock-key'] === 'audio')[0];
+  assert.equal(lock().props.disabled, true);
+  list(render(props), (node) => 'data-mo-image-params-lock' in node.props)[0].props.onClick();
+  assert.equal(lock().props['aria-pressed'], 'false');
+  assert.equal(enable().props.disabled, false);
+  assert.equal(control('form.paramName'), undefined);
+  enable().props.onChange({ target: { checked: true } });
+  control('form.paramName').props.onChange({ target: { value: '' } });
+  assert.equal(enable().props.checked, true);
+  control('form.paramName').props.onChange({ target: { value: 'clips' } });
+  control('media.referenceInput.cardinality').props.onChange({ target: { value: 'array' } });
+  list(render(props), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.modelOptions[model].referenceFields)), { audio: { name: 'clips', multiple: true } });
+});
+
+test('custom reference video binds inline URLs and saves a separate JSON template', () => {
+  const { render } = loadClient();
+  const request = {
+    path: '/video', body: '{"prompt":"{{prompt}}","poster":"{{image}}","clips":"{{videos}}","nested":{"first":"prefix {{video}}"}}'
+  };
+  let saved;
+  const props = { kind: 'video', onSave: (value) => { saved = value; }, provider: providerOf('custom-video', {
+    presetId: '', baseUrl: 'https://example.test', models: ['mixed'],
+    request: { ...request, responseType: 'binary', format: 'mp4' },
+    modelOptions: { mixed: { request, imageInput: 'url', videoInput: 'url' } }
+  }) };
+  list(render(props), (node) => node.props['aria-label'] === 'form.modelOptions 1')[0].props.onClick({ currentTarget: { focus() {} } });
+  const box = (name) => list(render(props), (node) => node.props['data-param-box'] === name)[0];
+  const mode = () => list(box('video'), (node) => node.props['aria-label'] === 'media.videoReference.input')[0];
+  assert.equal(mode().props.value, 'url');
+  assert.deepEqual(list(mode(), (node) => node.type === 'option').map(({ props }) => props.value), ['url', 'json']);
+  assert.equal(list(box('image'), (node) => 'data-media-reference-binding' in node.props)[0].props.value, 'poster');
+  assert.equal(list(box('video'), (node) => 'data-media-video-reference-binding' in node.props)[0].props.value, 'clips');
+  assert.ok(list(box('common'), (node) => node.props['data-param-role'] === 'video').length);
+
+  mode().props.onChange({ target: { value: 'json' } });
+  const editor = list(box('video'), (node) => node.props['aria-label'] === 'media.videoReference.json')[0];
+  assert.deepEqual(JSON.parse(editor.props.value), { video_url: '{{video_url}}' });
+  const videoInputJson = '{"reference":{"url":"{{video_url}}"}}';
+  editor.props.onChange({ target: { value: videoInputJson } });
+  list(render(props), (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  assert.equal(saved.modelOptions.mixed.videoInput, 'json');
+  assert.equal(saved.modelOptions.mixed.videoInputJson, videoInputJson);
+  assert.equal(saved.modelOptions.mixed.imageInput, 'url');
+  assert.deepEqual(JSON.parse(saved.modelOptions.mixed.request.body), JSON.parse(request.body));
 });
