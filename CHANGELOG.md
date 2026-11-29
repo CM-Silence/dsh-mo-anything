@@ -2,6 +2,8 @@
 
 ## v0.2.0
 
+此版本已支持**全模态输入和输出**。
+
 - **支持本地免费读取音频和视频。** 内置 MIT 许可的 Whisper Base INT8 用于语音转写，Apache-2.0 许可的 Zipformer Small INT8 用于识别环境声、音乐等声音事件。视频支持查看元数据、生成概览宫格和按时间点抽帧。生成的媒体只在用户明确要求检查时才会读取，以节省上下文空间。
 - **内置跨平台媒体工具。** `ffmpeg` 和 `ffprobe` 随安装包提供，覆盖 Windows x64、macOS Intel 和 Apple Silicon、Linux x64 和 ARM64。插件会自动选择对应版本，macOS 和 Linux 首次读取时从安装包本地解压，无需单独下载或配置 `PATH`。
 - **支持参考视频输入。** 方舟 Seedance、Runway Seedance、万相、可灵、Gemini Omni 和海螺的部分模型支持参考视频。可用来源包括公网链接、平台素材 ID 和本地视频，具体由模型决定。
