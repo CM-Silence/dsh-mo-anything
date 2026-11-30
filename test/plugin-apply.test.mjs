@@ -112,7 +112,22 @@ test('apply registers tools, the prompt section and runtime skills', async (t) =
   assert.match(text, /生成公式/);
   assert.match(text, /无 negative prompt/);
 
-  assert.equal(skills.length, 2);
+  const skillTools = {
+    'mo-image-generation': 'mo_image_generate',
+    'mo-image-editing': 'mo_image_edit',
+    'mo-audio-generation': 'mo_audio_generate',
+    'mo-audio-editing': 'mo_audio_generate',
+    'mo-audio-read': 'mo_audio_read',
+    'mo-video-generation': 'mo_video_generate',
+    'mo-video-editing': 'mo_video_generate',
+    'mo-video-read': 'mo_video_read'
+  };
+  assert.deepEqual(skills.map(({ name }) => name).sort(), Object.keys(skillTools).sort());
+  for (const skill of skills) {
+    const tool = tools.find(({ name }) => name === skillTools[skill.name]);
+    assert.ok(tool.description.includes(skill.name), `tool should point to ${skill.name}`);
+    assert.ok(skill.description && skill.whenToUse && skill.content.trim(), skill.name);
+  }
   const generationSkill = skills.find((item) => item.name === 'mo-image-generation');
   const editingSkill = skills.find((item) => item.name === 'mo-image-editing');
   assert.ok(generationSkill);
