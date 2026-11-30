@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createGunzip } from 'node:zlib';
-import { mediaProcessRunner } from '../lib/local-media.js';
+import { mediaProcessRunner, probeMediaDuration } from '../lib/local-media.js';
 import { probeVideo } from '../lib/video-read.js';
 
 const posixTargets = {
@@ -77,6 +77,11 @@ test('bundled media tools probe, decode and resample with no system FFmpeg on PA
   assert.equal(metadata.width, 96);
   assert.equal(metadata.height, 64);
   assert.equal(metadata.hasAudio, true);
+  assert.equal(await probeMediaDuration(file, 'video', run), 1);
+  const audioFile = path.join(directory, '声音.wav');
+  await run('ffmpeg', ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'sine=sample_rate=16000:duration=1.25', audioFile]);
+  assert.equal(await probeMediaDuration(audioFile, 'audio', run), 1.25);
+  assert.equal(await probeMediaDuration(audioFile, 'video', run), undefined);
   const { data: frame } = await run('ffmpeg', ['-v', 'error', '-i', file, '-an', '-frames:v', '1',
     '-vf', 'scale=48:32', '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1']);
   assert.equal(frame.length, 48 * 32 * 3);

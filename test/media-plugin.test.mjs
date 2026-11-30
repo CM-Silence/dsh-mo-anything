@@ -201,6 +201,14 @@ test('the DSH media tools save images, audio, and video in their own directories
   const playableAudio = await authenticatedFetch(audioLink);
   assert.equal(playableAudio.headers.get('content-type'), 'audio/mpeg');
   assert.deepEqual(Buffer.from(await playableAudio.arrayBuffer()), audio);
+  const legacyWav = spoken.path.replace(/\.mp3$/, '.wav');
+  const wavHeader = Buffer.from('52494646247d000057415645666d74201000000001000100803e0000007d00000200100064617461007d0000', 'hex');
+  await writeFile(legacyWav, Buffer.concat([wavHeader, Buffer.alloc(32_000)]));
+  const legacyToken = audioTool.output.presentationMeta({}, { path: legacyWav }).moAnythingMedia.token;
+  const durationLink = `${origin}/api/mo-anything/files/${legacyToken}?metadata=duration`;
+  assert.equal((await fetch(durationLink)).status, 401);
+  assert.deepEqual(await (await authenticatedFetch(durationLink)).json(), { durationSeconds: 1 });
+  assert.deepEqual(await (await authenticatedFetch(audioLink + '?metadata=duration')).json(), { durationSeconds: null });
   events.get('tools/result')(audioExec, { isError: false });
   assert.equal(presented[0].value.files[0].path, spoken.path);
 
