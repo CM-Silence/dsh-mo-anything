@@ -14,7 +14,7 @@ function mockedProvider(providerId, responses, args = {}) {
     fetch: async (url, init) => {
       const response = responses[calls.length];
       assert.ok(response, 'unexpected provider request');
-      calls.push({ url, ...init, body: init.body && JSON.parse(init.body) });
+      calls.push({ url, ...init, body: typeof init.body === 'string' ? JSON.parse(init.body) : init.body });
       return response;
     },
     ...args
@@ -27,6 +27,126 @@ const video = () => new Response('video bytes', { headers: { 'Content-Type': 'vi
 const miniMaxAudio = () => Response.json({ data: { audio: 'aabb' }, base_resp: { status_code: 0 } });
 const googleOutput = (type, content) => Response.json({
   steps: [{ type: 'model_output', content: [{ type, ...content }] }]
+});
+
+test('local speech presets send speech requests and wrap CosyVoice PCM as WAV', async () => {
+  for (const [providerId, model, path, voice, format] of [
+    ['kokoro-speech', 'kokoro', '/v1/audio/speech', 'af_bella', 'mp3'],
+    ['localai-speech', 'piper-zh', '/v1/audio/speech', undefined, 'wav'],
+    ['vllm-omni-speech', 'Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice', '/v1/audio/speech', undefined, 'wav']
+  ]) {
+    const run = mockedProvider(providerId, [audio()], { model, apiKey: '' });
+    assert.equal((await run.result).extension, format);
+    assert.equal(new URL(run.calls[0].url).pathname, path);
+    assert.deepEqual(run.calls[0].body, { model, input: 'Test prompt', response_format: format, ...(voice && { voice }) });
+    assert.equal(run.calls[0].headers.Authorization, undefined);
+  }
+  await assert.rejects(mockedProvider('gpt-sovits-speech', []).result, /reference audio path/);
+  const sovits = mockedProvider('gpt-sovits-speech', [new Response('wav', { headers: { 'Content-Type': 'audio/wav' } })], {
+    options: { referencePath: 'voices/test.wav', referenceText: '参考文本', referenceLanguage: 'zh' }
+  });
+  assert.equal((await sovits.result).extension, 'wav');
+  assert.equal(sovits.calls[0].url, 'http://127.0.0.1:9880/tts');
+  assert.deepEqual(sovits.calls[0].body, {
+    text: 'Test prompt', text_lang: 'auto', ref_audio_path: 'voices/test.wav',
+    prompt_lang: 'zh', prompt_text: '参考文本', media_type: 'wav', streaming_mode: false
+  });
+
+  const pcm = Buffer.from([1, 2, 3, 4]);
+  const cosy = mockedProvider('cosyvoice-speech', [new Response(pcm)]);
+  const wav = await cosy.result;
+  assert.equal(cosy.calls[0].url, 'http://127.0.0.1:50000/inference_sft');
+  assert.deepEqual(Object.fromEntries(cosy.calls[0].body), { tts_text: 'Test prompt', spk_id: '中文女' });
+  assert.equal(cosy.calls[0].headers['Content-Type'], undefined);
+  assert.equal(wav.extension, 'wav');
+  assert.equal(wav.bytes.toString('ascii', 8, 12), 'WAVE');
+  assert.equal(wav.bytes.readUInt32LE(24), 22050);
+  assert.equal(wav.bytes.readUInt32LE(40), pcm.length);
+  assert.deepEqual(wav.bytes.subarray(44), pcm);
+});
+
+test('ACE-Step discovers installed models, polls music jobs, and authenticates the audio download', async () => {
+  const model = 'acestep-v15-turbo';
+  const wrapped = (data) => Response.json({ code: 200, data, error: null });
+  const catalog = await listMediaModels({ protocol: 'ace-step-music', baseUrl: MEDIA_PRESETS['ace-step-music'].baseUrl,
+    signal: AbortSignal.timeout(1000), fetch: async (url) => {
+      assert.equal(url, 'http://127.0.0.1:8001/v1/models');
+      return wrapped({ models: [{ name: model, is_default: true }] });
+    }
+  });
+  assert.deepEqual(catalog.models, [model]);
+  const file = '/v1/audio?path=%2Ftmp%2Ftrack.mp3';
+  const run = mockedProvider('ace-step-music', [
+    wrapped({ task_id: 'song' }), wrapped([{ status: 0, task_id: 'song' }]),
+    wrapped([{ status: 1, task_id: 'song', result: JSON.stringify([{ status: 1, file }]) }]), audio()
+  ], { model, options: { lyrics: '歌詞', duration: 30 } });
+  assert.equal((await run.result).extension, 'mp3');
+  assert.deepEqual(run.calls.map(({ url }) => new URL(url).pathname), ['/release_task', '/query_result', '/query_result', '/v1/audio']);
+  assert.deepEqual(run.calls[0].body, {
+    model, prompt: 'Test prompt', lyrics: '歌詞', audio_duration: 30, audio_format: 'mp3', batch_size: 1
+  });
+  assert.deepEqual(run.calls[2].body, { task_id_list: ['song'] });
+  assert.equal(run.calls[3].url, 'http://127.0.0.1:8001' + file);
+  assert.equal(run.calls[3].headers.Authorization, 'Bearer test-secret');
+  const failed = mockedProvider('ace-step-music', [
+    wrapped({ task_id: 'song' }), wrapped([{ status: 2, task_id: 'song', result: 'out of memory (test-secret)' }])
+  ], { model });
+  await assert.rejects(failed.result, ({ message }) => message.includes('out of memory') && !message.includes('test-secret'));
+});
+
+test('LocalAI and vLLM-Omni submit audio generation to their documented endpoints', async () => {
+  for (const [preset, model, audioType, path, expected] of [
+    ['localai-music', 'ace-step-turbo', 'music', '/v1/sound-generation',
+      { model_id: 'ace-step-turbo', text: 'Test prompt', duration_seconds: 12, instrumental: false }],
+    ['localai-sound-effects', 'audioldm2', 'sound-effects', '/v1/sound-generation',
+      { model_id: 'audioldm2', text: 'Test prompt', duration_seconds: 12 }],
+    ['vllm-omni-audio', 'stabilityai/stable-audio-open-1.0', 'sound-effects', '/v1/audio/generate',
+      { model: 'stabilityai/stable-audio-open-1.0', input: 'Test prompt', audio_length: 12, response_format: 'wav' }]
+  ]) {
+    const run = mockedProvider(preset, [new Response('audio', { headers: { 'Content-Type': 'audio/wav' } })], {
+      model, audioType, options: { duration: 12 }
+    });
+    assert.equal((await run.result).extension, 'wav');
+    assert.equal(new URL(run.calls[0].url).pathname, path);
+    assert.deepEqual(run.calls[0].body, expected);
+  }
+});
+
+test('local video presets forward a first frame and retrieve generated video', async () => {
+  const image = { contentType: 'image/png', buffer: Buffer.from('frame') };
+  const options = { size: '832×480', frames: 81, fps: 16, seed: 42 };
+  const localAi = mockedProvider('localai-video', [Response.json({ data: [{ url: '/generated-videos/test.mp4' }] }), video()], {
+    model: 'longcat-video', options, images: [image]
+  });
+  assert.equal((await localAi.result).extension, 'mp4');
+  assert.deepEqual(localAi.calls[0].body, {
+    model: 'longcat-video', prompt: 'Test prompt', width: 832, height: 480, num_frames: 81, fps: 16, seed: 42,
+    start_image: 'data:image/png;base64,' + image.buffer.toString('base64')
+  });
+  assert.deepEqual(localAi.calls.map(({ url }) => new URL(url).pathname), ['/video', '/generated-videos/test.mp4']);
+
+  for (const providerId of ['vllm-omni-video', 'sglang-video']) {
+    const model = 'Wan-AI/Wan2.2-I2V-A14B-Diffusers';
+    const baseUrl = MEDIA_PRESETS[providerId].baseUrl.replace('/v1', '/proxy/v1');
+    const run = mockedProvider(providerId, [
+      Response.json({ id: 'video-test', status: 'queued' }),
+      Response.json({ id: 'video-test', status: 'in_progress' }),
+      Response.json({ id: 'video-test', status: 'completed' }), video()
+    ], { baseUrl, model, options, images: [image] });
+    assert.equal((await run.result).extension, 'mp4');
+    const form = run.calls[0].body;
+    assert.deepEqual(Object.fromEntries([...form].filter(([name]) => name !== 'input_reference')), {
+      model, prompt: 'Test prompt', size: '832x480', num_frames: '81', fps: '16', seed: '42'
+    });
+    assert.equal(form.get('input_reference').type, 'image/png');
+    assert.equal(await form.get('input_reference').text(), 'frame');
+    assert.deepEqual(run.calls.map(({ url }) => new URL(url).pathname), [
+      '/proxy/v1/videos', '/proxy/v1/videos/video-test', '/proxy/v1/videos/video-test', '/proxy/v1/videos/video-test/content'
+    ]);
+    assert.equal(run.calls[3].headers.Authorization, 'Bearer test-secret');
+    await assert.rejects(mockedProvider(providerId, [Response.json({ id: 'failed', status: 'failed' })], { model }).result,
+      /job failed/);
+  }
 });
 
 test('saved custom reference names emit typed media values without request-template placeholders', async (t) => {

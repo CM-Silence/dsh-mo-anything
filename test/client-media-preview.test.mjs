@@ -68,6 +68,7 @@ test('the chat tail plays settled audio and nested video results without an assi
     assert.equal(media.tag, kind);
     assert.equal(media.props.src, route + token(kind));
     assert.equal(media.props.controls, true);
+    assert.equal(media.props.preload, 'metadata');
     assert.equal(media.props.playsInline, kind === 'video' ? true : undefined);
     assert.deepEqual(extra, []);
   }

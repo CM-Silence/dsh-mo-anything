@@ -520,6 +520,31 @@ test('audio provider setup loads its preset catalog and leaves a saved key out o
   assert.equal(modelId.props.value, 'narrator-1');
 });
 
+test('audio and video expose their native API presets under local models', async () => {
+  const { settings, writes } = loadClient();
+  for (const [kind, expected] of [
+    ['audio', ['comfyui-audio', 'kokoro-speech', 'gpt-sovits-speech', 'cosyvoice-speech', 'ace-step-music',
+      'localai-speech', 'localai-music', 'localai-sound-effects', 'vllm-omni-speech', 'vllm-omni-audio']],
+    ['video', ['comfyui-video', 'localai-video', 'vllm-omni-video', 'sglang-video']]
+  ]) {
+    settings(kind);
+    await tick();
+    button(settings(kind), '添加模型提供商').props.onClick();
+    button(settings(kind), '本地模型').props.onClick();
+    const form = () => list(settings(kind), (node) => node.type === 'form')[0];
+    const selector = list(form(), (node) => node.type === 'select')[0];
+    assert.deepEqual(list(selector, (node) => node.type === 'option').map((node) => node.props.value), expected);
+    const id = kind === 'audio' ? 'kokoro-speech' : 'sglang-video';
+    selector.props.onChange({ target: { value: id } });
+    assert.equal(list(form(), (node) => node.type === 'input' && node.props.type === 'url')[0].props.value, MEDIA_PRESETS[id].baseUrl);
+    assert.match(text(form()), /部署文档/);
+    assert.doesNotMatch(text(form()), /解析工作流/);
+    form().props.onSubmit({ preventDefault() {} });
+    await tick();
+    assert.equal(writes.at(-1).config.providers.at(-1).presetId, id);
+  }
+});
+
 test('video setup exposes the local workflow and custom API editors through the shared add modes', async () => {
   const { settings, writes } = loadClient();
   settings('video');
