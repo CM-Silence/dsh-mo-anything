@@ -730,4 +730,29 @@ test('the DSH media tools save images, audio, and video in their own directories
   const fixed = await audioTool.execute({ prompt: 'Fixed model.' });
   assert.equal(fixed.model, 'multi-voice');
   assert.deepEqual(calls.at(-1).body, { input: 'Fixed model.' });
+
+  // The mock server rejects the first model. Only the authorized invocation reaches it.
+  const soundModel = autoAudio.modelOptions[candidate];
+  const soundChoices = { ...autoAudio, models: ['broken', 'speech', 'second-sound'], modelOptions: {
+    broken: { ...soundModel, request: { ...soundModel.request, path: '/missing-sound' } },
+    speech: autoAudio.modelOptions['multi-voice'], 'second-sound': soundModel
+  } };
+  assert.equal((await put('audio', soundChoices, {}, 'auto')).status, 200);
+  userRequest();
+  await mediaSettings.execute({ kind: 'audio' }, exec('sound-choices'));
+  const beforeFailure = calls.length;
+  await assert.rejects(audioTool.execute({ prompt: 'Door slam', model: 'broken' }, exec('failed-sound')),
+    /Auto 模型 broken .*（second-sound）/);
+  await assert.rejects(audioTool.execute({ prompt: 'Door slam', model: 'second-sound' }, exec('unapproved-sound')), /已经尝试过/);
+  assert.equal(calls.length, beforeFailure + 1);
+
+  const clipModel = autoVideo.modelOptions[candidate];
+  const clipChoices = { ...autoVideo, models: ['broken', 'text-only', 'next-clip'], modelOptions: {
+    broken: { ...clipModel, request: { ...clipModel.request, path: '/missing-clip' } }, 'next-clip': clipModel
+  } };
+  assert.equal((await put('video', clipChoices, {}, 'auto')).status, 200);
+  await mediaSettings.execute({ kind: 'video' }, exec('clip-choices'));
+  await assert.rejects(videoEdit.execute({ prompt: 'Animate the photo', images: [picture.path], model: 'broken' }, exec('failed-clip')),
+    /Auto 模型 broken .*（next-clip）/);
+  assert.equal(calls.length, beforeFailure + 2);
 });
