@@ -213,6 +213,8 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.equal(presented[0].value.files[0].path, spoken.path);
 
   const videoTool = tools.get('mo_video_generate');
+  const videoEdit = tools.get('mo_video_edit');
+  const audioEdit = tools.get('mo_audio_edit');
   assert.ok(tools.has('mo_video_read'));
   assert.match(videoTool.parameters.properties.inspect_result.description, /mo_video_read/);
   const videoRead = exec('v-settings');
@@ -252,11 +254,11 @@ test('the DSH media tools save images, audio, and video in their own directories
   await writeFile(reference, Buffer.from(png, 'base64'));
   const fromImage = { prompt: 'The grass moves in the wind.', images: [reference], inspect_result: true };
   const beforeImage = calls.length;
-  await assert.rejects(videoTool.execute({ ...fromImage, image_mode: 'reference' }, exec('v-unsupported')), /不支持此图片用途/);
+  await assert.rejects(videoEdit.execute({ ...fromImage, image_mode: 'reference' }, exec('v-unsupported')), /不支持此图片用途/);
   assert.equal(calls.length, beforeImage);
   const videoImageExec = exec('v-image');
   const [imageMovie, imageReplay] = await Promise.all([
-    videoTool.execute(fromImage, videoImageExec), videoTool.execute(fromImage, videoImageExec)
+    videoEdit.execute(fromImage, videoImageExec), videoEdit.execute(fromImage, videoImageExec)
   ]);
   assert.deepEqual(imageMovie, imageReplay);
   assert.deepEqual(await readFile(imageMovie.path), video);
@@ -265,7 +267,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.equal(calls[beforeImage].url, '/test/image_to_video');
   assert.equal(calls[beforeImage].body.promptImage, `data:image/png;base64,${png}`);
   assert.equal(calls.length, beforeImage + 3);
-  await assert.rejects(videoTool.execute({ ...fromImage, images: [path.join(workspace, 'another-frame.png')] }, videoImageExec),
+  await assert.rejects(videoEdit.execute({ ...fromImage, images: [path.join(workspace, 'another-frame.png')] }, videoImageExec),
     { code: 'call_conflict' });
 
   turn++;
@@ -377,14 +379,14 @@ test('the DSH media tools save images, audio, and video in their own directories
   const beforeNativeReference = calls.length;
   assert.equal((await put('video', nativeReference)).status, 200);
   assert.equal((await mediaSettings.execute({ kind: 'video' })).video.videoReference.maxCount, 10);
-  assert.equal(videoTool.parameters.properties.videos.maxItems, 10);
+  assert.equal(videoEdit.parameters.properties.videos.maxItems, 10);
   assert.match(videoTool.description, /HTML\/CSS\/SVG/);
-  await videoTool.execute({ prompt: 'Follow this camera motion.', videos: [movie.path] });
+  await videoEdit.execute({ prompt: 'Follow this camera motion.', videos: [movie.path] });
   assert.deepEqual(calls[beforeNativeReference].body.referenceVideos, [{ type: 'video', uri: 'data:video/mp4;base64,' + video.toString('base64') }]);
   assert.equal((await put('video', { ...nativeReference, modelOptions: { seedance2_5: { videoInput: 'none' } } })).status, 200);
   assert.equal((await mediaSettings.execute({ kind: 'video' })).video.videoReference, undefined);
   const beforeDisabledReference = calls.length;
-  await assert.rejects(videoTool.execute({ prompt: 'Follow this camera motion.', videos: [referenceUrl] }), /未启用参考视频/);
+  await assert.rejects(videoEdit.execute({ prompt: 'Follow this camera motion.', videos: [referenceUrl] }), /未启用参考视频/);
   assert.equal(calls.length, beforeDisabledReference);
 
   const imageOptions = { imageInput: 'base64' };
@@ -400,17 +402,17 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.deepEqual(customSettings.options, { batch: { type: 'number' } });
   const beforeOverride = calls.length;
   for (const options of [{ seed: 1 }, { pictures: ['fake'] }, { caption: 'override' }, { batch: '2' }]) {
-    await assert.rejects(videoTool.execute({ prompt: 'Animate the picture.', images: [picture.path], options }),
+    await assert.rejects(videoEdit.execute({ prompt: 'Animate the picture.', images: [picture.path], options }),
       /Media settings mismatch/);
   }
   assert.equal(calls.length, beforeOverride);
-  await videoTool.execute({ prompt: 'Animate the picture.', images: [picture.path], options: { batch: 2 } });
+  await videoEdit.execute({ prompt: 'Animate the picture.', images: [picture.path], options: { batch: 2 } });
   assert.deepEqual(calls.at(-1).body, { caption: 'Animate the picture.', pictures: [png], batch: 2, seed: 42 });
 
   const jsonOptions = { imageInput: 'json', imageInputJson: '{"inputs":{"image_url":"{{image_data_url}}"}}' };
   assert.equal((await put('video', { ...custom, modelOptions: { 'custom-clip': jsonOptions } })).status, 200);
   assert.equal((await mediaSettings.execute({ kind: 'video' })).video.imageInput, 'json');
-  await videoTool.execute({ prompt: 'Animate this photo.', images: [picture.path] });
+  await videoEdit.execute({ prompt: 'Animate this photo.', images: [picture.path] });
   assert.deepEqual(calls.at(-1).body, { caption: 'Animate this photo.', model: 'custom-clip', inputs: { image_url: `data:image/png;base64,${png}` } });
 
   const customVideoOptions = { ...jsonOptions, videoInput: 'json', videoInputJson: '{"inputs":{"clips":"{{videos_url}}"}}', exposedParams: ['inputs'] };
@@ -418,7 +420,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   const videoTemplateSettings = (await mediaSettings.execute({ kind: 'video' })).video;
   assert.equal(videoTemplateSettings.videoInput, 'json');
   assert.equal(videoTemplateSettings.options, undefined);
-  await videoTool.execute({ prompt: 'Follow the clip and photo.', images: [picture.path], videos: [referenceUrl] });
+  await videoEdit.execute({ prompt: 'Follow the clip and photo.', images: [picture.path], videos: [referenceUrl] });
   assert.deepEqual(calls.at(-1).body.inputs, { image_url: `data:image/png;base64,${png}`, clips: [referenceUrl] });
   assert.equal((await put('video', { ...custom, modelOptions: { 'custom-clip': { videoInput: 'url' } } })).status, 400);
 
@@ -483,7 +485,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.equal(savedLocal.status, 200);
   assert.deepEqual((await savedLocal.json()).config.video.providers[0].modelOptions['my-workflow'].output, { format: 'mp4' });
   const noImageCalls = calls.length;
-  await assert.rejects(videoTool.execute({ prompt: 'Animate the photo.', images: [picture.path] }, exec('v-unsupported-model')),
+  await assert.rejects(videoEdit.execute({ prompt: 'Animate the photo.', images: [picture.path] }, exec('v-unsupported-model')),
     /不支持图生视频.*请到设置 → 视频模型/);
   assert.equal(calls.length, noImageCalls);
   assert.deepEqual((await mediaSettings.execute({ kind: 'video' })).video.options, { '1.fps': { type: 'number' } });
@@ -527,7 +529,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.deepEqual(soundSettings.audio.options, { loop: { type: 'boolean' } });
   assert.deepEqual(soundSettings.audio.audioReference, { maxCount: 10, source: 'url' });
   const audios = ['https://assets.example.com/door.wav'];
-  assert.deepEqual(await readFile((await audioTool.execute({ prompt: 'A closing door.', options: { loop: true }, audios })).path), audio);
+  assert.deepEqual(await readFile((await audioEdit.execute({ prompt: 'A closing door.', options: { loop: true }, audios })).path), audio);
   assert.equal(calls.at(-1).url, '/test/custom-sound');
   assert.deepEqual(calls.at(-1).body, { description: 'A closing door.', loop: true, reference_tracks: audios });
 
@@ -677,7 +679,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   await assert.rejects(audioTool.execute({ prompt: 'Invalid ID type.', model: 2 }), /Pass a nonempty model ID/);
   await assert.rejects(audioTool.execute({ prompt: 'Auto model without ID.' }, exec('auto-missing')), /Model Auto requires/);
   await assert.rejects(audioTool.execute({ prompt: 'Use an unknown model.', model: 'candidate-v2' }, exec('auto-unknown')), /current provider catalog/);
-  await assert.rejects(videoTool.execute({ prompt: 'Animate an image.', model: 'base-clip', images: [picture.path] }, exec('auto-bad-ref')), /不支持图生视频/);
+  await assert.rejects(videoEdit.execute({ prompt: 'Animate an image.', model: 'base-clip', images: [picture.path] }, exec('auto-bad-ref')), /不支持图生视频/);
   assert.equal(calls.length, afterLongSpeech, 'invalid model or image mode never submits a request');
 
   const sound = await audioTool.execute({ model: candidate, prompt: 'Close the door.' }, exec('auto-audio'));
@@ -685,29 +687,29 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.deepEqual(calls.at(-1).body, { model_id: candidate, description: 'Close the door.' });
   const clipArgs = { model: candidate, prompt: 'Track the scene.', images: [picture.path], videos: [referenceUrl], options: { render_quality: 'high' } };
   const clipExec = exec('auto-video');
-  const [autoClip, sameClip] = await Promise.all([videoTool.execute(clipArgs, clipExec), videoTool.execute(clipArgs, clipExec)]);
+  const [autoClip, sameClip] = await Promise.all([videoEdit.execute(clipArgs, clipExec), videoEdit.execute(clipArgs, clipExec)]);
   assert.deepEqual(autoClip, sameClip);
   assert.equal(autoClip.model, candidate);
   assert.equal(calls.length, afterLongSpeech + 2, 'both Auto generations each submit once');
   assert.deepEqual(calls.at(-1).body, {
     engine: candidate, description: 'Track the scene.', render_quality: 'high', frame: 'data:image/png;base64,' + png, reference_video: referenceUrl
   });
-  await assert.rejects(videoTool.execute({ ...clipArgs, model: 'base-clip' }, clipExec), /指纹不一致/);
-  await assert.rejects(videoTool.execute({ ...clipArgs, videos: ['https://assets.example.com/another.mp4'] }, clipExec), /指纹不一致/);
+  await assert.rejects(videoEdit.execute({ ...clipArgs, model: 'base-clip' }, clipExec), /指纹不一致/);
+  await assert.rejects(videoEdit.execute({ ...clipArgs, videos: ['https://assets.example.com/another.mp4'] }, clipExec), /指纹不一致/);
   assert.equal(calls.length, afterLongSpeech + 2);
 
   autoVideo.modelOptions[candidate].request.body = '{"backend_model":"{{model}}","description":"{{prompt}}","render_quality":"medium","frame":"{{image}}","reference_video":"{{video}}"}';
   assert.equal((await put('video', autoVideo, {}, 'auto')).status, 200);
-  const updated = await videoTool.execute(clipArgs, exec('auto-video-changed'));
+  const updated = await videoEdit.execute(clipArgs, exec('auto-video-changed'));
   assert.equal(updated.needsSettings, true);
   assert.notEqual(updated.settings.changes.candidateRevision, autoCatalog.video.candidateRevision);
   assert.equal(calls.length, afterLongSpeech + 2);
 
   delete autoVideo.modelOptions[candidate].exposedParams;
   assert.equal((await put('video', autoVideo, {}, 'auto')).status, 200);
-  await assert.rejects(videoTool.execute(clipArgs), /Unsupported option: render_quality/);
+  await assert.rejects(videoEdit.execute(clipArgs), /Unsupported option: render_quality/);
   assert.equal(calls.length, afterLongSpeech + 2);
-  const defaultClip = await videoTool.execute({ model: candidate, prompt: 'Use saved quality.', images: [picture.path] });
+  const defaultClip = await videoEdit.execute({ model: candidate, prompt: 'Use saved quality.', images: [picture.path] });
   assert.equal(defaultClip.model, candidate);
   assert.equal(calls.at(-1).body.backend_model, candidate);
   assert.equal(calls.at(-1).body.render_quality, 'medium');

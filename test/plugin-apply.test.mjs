@@ -57,7 +57,7 @@ test('apply registers tools, the prompt section and runtime skills', async (t) =
   assert.equal(status.key.source, 'config');
   assert.equal(status.capabilities.maxRefs, 16);
 
-  assert.equal(tools.length, 8);
+  assert.equal(tools.length, 10);
   const generate = tools.find((tool) => tool.name === 'mo_image_generate');
   const edit = tools.find((tool) => tool.name === 'mo_image_edit');
   const settings = tools.find((tool) => tool.name === 'mo_image_settings');
@@ -116,10 +116,10 @@ test('apply registers tools, the prompt section and runtime skills', async (t) =
     'mo-image-generation': 'mo_image_generate',
     'mo-image-editing': 'mo_image_edit',
     'mo-audio-generation': 'mo_audio_generate',
-    'mo-audio-editing': 'mo_audio_generate',
+    'mo-audio-editing': 'mo_audio_edit',
     'mo-audio-read': 'mo_audio_read',
     'mo-video-generation': 'mo_video_generate',
-    'mo-video-editing': 'mo_video_generate',
+    'mo-video-editing': 'mo_video_edit',
     'mo-video-read': 'mo_video_read'
   };
   assert.deepEqual(skills.map(({ name }) => name).sort(), Object.keys(skillTools).sort());

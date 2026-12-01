@@ -1,5 +1,9 @@
 # 更新日志
 
+## 未发布
+
+- **拆分音频和视频的生成与编辑工具。** 纯文本创作使用 `mo_audio_generate` 或 `mo_video_generate`。原来传给生成工具的参考音频请改传 `mo_audio_edit`，参考图或视频请改传 `mo_video_edit`。
+
 ## v0.2.1
 
 - **新增 9 个本地音频预设。** 支持 Kokoro-FastAPI、GPT-SoVITS API v2 和 CosyVoice SFT 语音合成、ACE-Step 1.5 音乐生成，以及 LocalAI 和 vLLM-Omni 的语音、音乐和音效接口。

@@ -6,7 +6,7 @@ whenToUse: 无参考素材生成视频时，需要当前上下文中没有的分
 
 # 文字生成视频
 
-用户要生成新镜头或明确指定视频模型时，用 `mo_video_generate`。只写脚本、分镜或提示词时直接交付文字。若用户要依据已有图片或视频生成，保留素材并使用 `mo-video-editing` 的参考写法。
+用户要生成新镜头或明确指定视频模型时，用 `mo_video_generate`。只写脚本、分镜或提示词时直接交付文字。若用户要依据已有图片或视频生成，将素材传给 `mo_video_edit`，遵循 `mo-video-editing` 的参考写法。
 
 本会话首次生成视频前调用 `mo_media_settings({"kind":"video"})`。固定模型省略 `model`。Auto 从当前 `models` 取真实 ID，详情缺失或 `candidateRevision` 变化时用 `kind`、`model` 查询。遵循 `promptGuide`，仅传 `settings.options` 开放的选项。固定画幅、时长、分辨率由选择器应用。优化开启时补足粗略想法；已有合适成稿直接复用。优化关闭时使用原话，用户要求改写时才改写。
 

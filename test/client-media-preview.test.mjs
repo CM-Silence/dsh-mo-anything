@@ -50,9 +50,9 @@ test('the chat tail plays settled audio and nested video results without an assi
   const { render, order, t } = loadPreviewSlot();
   assert.ok(order < 0, 'the player precedes the default-order native file card');
   const rows = [
-    { root: result('mo_audio_generate', { meta: metadata('audio', 'audio') }) },
+    { root: result('mo_audio_edit', { meta: metadata('audio', 'audio') }) },
     { root: result('run_code', { subCalls: [
-      result('mo_video_generate', { meta: metadata('video', 'video') }),
+      result('mo_video_edit', { meta: metadata('video', 'video') }),
       result('mo_video_generate', { meta: metadata('video', 'video') }),
       result('mo_audio_generate', { isError: true, meta: metadata('audio', 'failed') }),
       result('mo_audio_generate', { content: [{ type: 'text', text: '{"needsSettings":true}' }] }),

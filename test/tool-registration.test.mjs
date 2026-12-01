@@ -66,8 +66,18 @@ test('every media tool registers under the DSH output contract', async (t) => {
 
   assert.deepEqual(
     registered.map((tool) => tool.name).sort(),
-    ['mo_audio_generate', 'mo_audio_read', 'mo_image_edit', 'mo_image_generate', 'mo_image_settings', 'mo_media_settings', 'mo_video_generate', 'mo_video_read']
+    ['mo_audio_edit', 'mo_audio_generate', 'mo_audio_read', 'mo_image_edit', 'mo_image_generate', 'mo_image_settings', 'mo_media_settings', 'mo_video_edit', 'mo_video_generate', 'mo_video_read']
   );
+  for (const kind of ['audio', 'video']) {
+    const generate = registered.find((tool) => tool.name === `mo_${kind}_generate`);
+    const edit = registered.find((tool) => tool.name === `mo_${kind}_edit`);
+    const field = kind === 'audio' ? 'audios' : 'images';
+    assert.equal(generate.parameters.properties[field], undefined);
+    assert.ok(edit.parameters.properties[field]);
+    const args = { prompt: 'test' };
+    await assert.rejects(generate.execute({ ...args, [field]: ['ref'] }), new RegExp(edit.name));
+    await assert.rejects(edit.execute(args), new RegExp(field));
+  }
 });
 
 test('the settings output schema matches the payload and renders the same json', async (t) => {

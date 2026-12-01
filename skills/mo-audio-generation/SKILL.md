@@ -8,7 +8,7 @@ whenToUse: 文字生成或重做音频时，需要当前上下文中没有的模
 
 本会话首次生成音频前调用 `mo_media_settings({"kind":"audio"})`。固定模型省略 `model`。Auto 从 `audioTypeIndexes` 找到任务类型，再用零基索引（或 `all`）从 `models` 取真实 ID。候选详情缺失或 `candidateRevision` 变化时，用 `kind` 和该 ID 查询详情。生成时按 `audioType`、`promptGuide` 和开放的 `options` 调用 `mo_audio_generate`。
 
-优化开启时补足粗略需求，沿用已有成稿和用户指定语言。优化关闭时沿用原话，仅在用户要求时改写。固定的选择器参数由工具应用。用参考音频生成时，按 `mo-audio-editing` 的素材入口处理。
+优化开启时补足粗略需求，沿用已有成稿和用户指定语言。优化关闭时沿用原话，仅在用户要求时改写。固定的选择器参数由工具应用。用参考音频生成时，用 `mo_audio_edit` 并遵循 `mo-audio-editing` 的指引。
 
 ## 语音 · speech
 
