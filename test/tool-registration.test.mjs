@@ -68,13 +68,29 @@ test('every media tool registers under the DSH output contract', async (t) => {
     registered.map((tool) => tool.name).sort(),
     ['mo_audio_edit', 'mo_audio_generate', 'mo_audio_read', 'mo_image_edit', 'mo_image_generate', 'mo_image_settings', 'mo_media_settings', 'mo_video_edit', 'mo_video_generate', 'mo_video_read']
   );
+  const editingInputs = {
+    mo_image_edit: { images: ['reference.png'] }, mo_audio_edit: { audios: ['https://example.test/audio.wav'] },
+    mo_video_edit: { images: ['reference.png'] }
+  };
+  for (const tool of registered.filter(({ name }) => /_(generate|edit)$/.test(name))) {
+    const session = {};
+    const args = { prompt: 'test', ...editingInputs[tool.name] };
+    await assert.rejects(tool.execute(args, { agent: { session } }), /output_count/);
+    const warnings = await Promise.all([1, 2].map((index) => tool.execute(
+      { ...args, output_count: 2, output_index: index }, { agent: { session }, callId: 'warning-' + index }
+    )));
+    assert.equal(warnings[0].path, '');
+    assert.equal(warnings[0].note, '你正在尝试一次生成多份素材，这会消耗大量额度，请确保你理解了用户的需求，不要浪费用户的额度。如果你确定这就是用户想要的结果，请重试');
+    assert.equal(warnings[1].batch_confirmation, warnings[0].batch_confirmation);
+    assert.deepEqual(JSON.parse(tool.output.render(args, warnings[0])[0].text), warnings[0]);
+  }
   for (const kind of ['audio', 'video']) {
     const generate = registered.find((tool) => tool.name === `mo_${kind}_generate`);
     const edit = registered.find((tool) => tool.name === `mo_${kind}_edit`);
     const field = kind === 'audio' ? 'audios' : 'images';
     assert.equal(generate.parameters.properties[field], undefined);
     assert.ok(edit.parameters.properties[field]);
-    const args = { prompt: 'test' };
+    const args = { prompt: 'test', output_count: 1, output_index: 1 };
     await assert.rejects(generate.execute({ ...args, [field]: ['ref'] }), new RegExp(edit.name));
     await assert.rejects(edit.execute(args), new RegExp(field));
   }

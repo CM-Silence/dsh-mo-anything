@@ -1,3 +1,4 @@
+import { singleOutputTool, userMessage } from './fixtures/single-output.mjs';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -89,7 +90,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   });
   apply({
     effect: (fn) => fn(),
-    tools: { register: (tool) => tools.set(tool.name, tool) },
+    tools: { register: (tool) => tools.set(tool.name, singleOutputTool(tool)) },
     webServer: { getOrigin: () => origin, register: (route) => routes.push(route) },
     get(service) {
       if (service === 'connection') return {
@@ -165,6 +166,7 @@ test('the DSH media tools save images, audio, and video in their own directories
     surface: { contentGeneration: 0 },
     eventAt: (seq) => seq === 1 ? { type: 'system/message' } : undefined
   };
+  const userRequest = () => events.get('session/event')(session, userMessage);
   const concluded = new Set();
   const exec = (callId, toolSet = {}) => ({ callId, toolSet, agent: { session }, concludeTurn: () => concluded.add(callId) });
   const audioTool = tools.get('mo_audio_generate');
@@ -229,6 +231,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   await assert.rejects(videoTool.execute({ prompt: 'Wind over grass.', options: { ratio: '1280:720' } }, exec('v-fixed')),
     /Media settings mismatch \(not submitted\): Unsupported option/);
   assert.equal(calls.length, 1);
+  userRequest();
   const movie = await videoTool.execute({ prompt: 'Wind over grass.', options: { duration: 7 } }, exec('v'));
   assert.equal(path.dirname(movie.path), path.join(workspace, 'generated-videos'));
   assert.deepEqual(await readFile(movie.path), video);
@@ -252,10 +255,12 @@ test('the DSH media tools save images, audio, and video in their own directories
 
   const reference = path.join(workspace, 'first-frame.png');
   await writeFile(reference, Buffer.from(png, 'base64'));
+  userRequest();
   const fromImage = { prompt: 'The grass moves in the wind.', images: [reference], inspect_result: true };
   const beforeImage = calls.length;
   await assert.rejects(videoEdit.execute({ ...fromImage, image_mode: 'reference' }, exec('v-unsupported')), /不支持此图片用途/);
   assert.equal(calls.length, beforeImage);
+  userRequest();
   const videoImageExec = exec('v-image');
   const [imageMovie, imageReplay] = await Promise.all([
     videoEdit.execute(fromImage, videoImageExec), videoEdit.execute(fromImage, videoImageExec)
@@ -270,6 +275,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   await assert.rejects(videoEdit.execute({ ...fromImage, images: [path.join(workspace, 'another-frame.png')] }, videoImageExec),
     { code: 'call_conflict' });
 
+  userRequest();
   turn++;
   const beforeChange = calls.length;
   assert.equal((await put('audio', { ...speech, options: { ...speech.options, speed: 1.1 } })).status, 200);
@@ -296,6 +302,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.equal(calls.at(-1).body.voice, 'selector-voice');
   assert.equal(concluded.has('a-next'), false);
   assert.deepEqual(JSON.parse(audioTool.output.render(inspect, defaultSpeech)[0].text), { path: defaultSpeech.path });
+  userRequest();
   await assert.rejects(audioTool.execute({ prompt: 'Read this.', options: { voice: 'override' } }, exec('a-invalid')),
     /Media settings mismatch \(not submitted\): Unsupported option/);
   assert.equal(calls.length, beforeChange + 1);
@@ -677,14 +684,18 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.ok((await mediaSettings.execute({ kind: 'video', model: 'another-provider' })).video.hint);
 
   await assert.rejects(audioTool.execute({ prompt: 'Invalid ID type.', model: 2 }), /Pass a nonempty model ID/);
+  userRequest();
   await assert.rejects(audioTool.execute({ prompt: 'Auto model without ID.' }, exec('auto-missing')), /Model Auto requires/);
+  userRequest();
   await assert.rejects(audioTool.execute({ prompt: 'Use an unknown model.', model: 'candidate-v2' }, exec('auto-unknown')), /current provider catalog/);
   await assert.rejects(videoEdit.execute({ prompt: 'Animate an image.', model: 'base-clip', images: [picture.path] }, exec('auto-bad-ref')), /不支持图生视频/);
   assert.equal(calls.length, afterLongSpeech, 'invalid model or image mode never submits a request');
 
+  userRequest();
   const sound = await audioTool.execute({ model: candidate, prompt: 'Close the door.' }, exec('auto-audio'));
   assert.equal(sound.model, candidate);
   assert.deepEqual(calls.at(-1).body, { model_id: candidate, description: 'Close the door.' });
+  userRequest();
   const clipArgs = { model: candidate, prompt: 'Track the scene.', images: [picture.path], videos: [referenceUrl], options: { render_quality: 'high' } };
   const clipExec = exec('auto-video');
   const [autoClip, sameClip] = await Promise.all([videoEdit.execute(clipArgs, clipExec), videoEdit.execute(clipArgs, clipExec)]);

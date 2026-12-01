@@ -6,6 +6,12 @@ whenToUse: 依据参考图、参考视频或两者生成视频时，需要当前
 
 # 参考图与参考视频生成
 
+## 确定成品数量
+
+按用户要求独立交付的同类成品计数，每次调用填写总数 `output_count` 和本份序号 `output_index`（下例写作“序号/总数”）。“用这两张图做首尾帧”交付一条，填 1/1。“把两段视频分别调色导出”交付两条，各次分别填 1/2、2/2。主体、声音、镜头和参考文件都可以属于同一份成品。若份数或是否分别交付不确定（如“多做几个版本”），必须先向用户问清，再调用工具。
+
+多份首次调用会返回额度警告，尚未提交。核实需求后，在本批各次调用中带上返回的 `batch_confirmation`。如果发现用户只要一份，改用 1/1 并整合提示词。生成或编辑失败、超时、结果不明时，报告情况；只有用户明确允许才能重试。
+
 调用 `mo_video_edit`。把用户指定的图片按序放进 `images`，视频按序放进 `videos`。素材路径或链接留在对应数组里，提示词里通过编号交代各素材的用途。用户只要生成时直接转交素材；明确要求分析原片时才用 `mo_video_read` 看画面。
 
 ## 确定素材角色
@@ -46,4 +52,4 @@ whenToUse: 依据参考图、参考视频或两者生成视频时，需要当前
 | MiniMax H3 系列 | 首尾帧描述从起点到终点的连续过程。多素材可用 `<Picture 1>`、`<Video 1>` 命名来源，`<Subject 1>` 指跨镜头重复的角色。写清从哪份素材保留外观、从哪段转移动作，以及这些特征在哪个镜头出现。[H3 多参考指南](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/references/ref-en.txt) |
 | 智谱与本地工作流 | CogVideoX-3 原生支持首帧及首尾帧，-2 / -Flash 使用首帧。Vidu Q1 Text 是文生预设。LocalAI、vLLM-Omni、SGLang 的部分 I2V 模型只收首帧。自定义入口按实际 `imageModes`、`videoReference` 写，文件数量以工具为准。 |
 
-`needsSettings` 表示尚未提交。按返回值替换完整设置或在 `baseRevision` 上应用 `changes`、清除 `removed`，缺基线时用 `refresh:true`；保留仍适用的参考顺序和提示词。预检不匹配时刷新一次再纠正参数。生成成功由 DSH 展示视频。用户明确要求核对成片时才传 `inspect_result:true`，画面交给 `mo_video_read`，音轨交给 `mo_audio_read`。
+`needsSettings` 表示尚未提交。按返回值替换完整设置或在 `baseRevision` 上应用 `changes`、清除 `removed`，缺基线时用 `refresh:true`；保留仍适用的参考顺序和提示词。预检不匹配时报告错误。生成成功由 DSH 展示视频。用户明确要求核对成片时才传 `inspect_result:true`，画面交给 `mo_video_read`，音轨交给 `mo_audio_read`。

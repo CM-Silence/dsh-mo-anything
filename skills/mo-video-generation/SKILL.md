@@ -6,6 +6,12 @@ whenToUse: 无参考素材生成视频时，需要当前上下文中没有的分
 
 # 文字生成视频
 
+## 确定成品数量
+
+按用户要求独立交付的同类成品计数，每次调用填写总数 `output_count` 和本份序号 `output_index`（下例写作“序号/总数”）。“做一个含三个镜头的视频”交付一条，填 1/1。“每个镜头分别导出一条，共三条”交付三条，各次分别填 1/3、2/3、3/3。主体、声音、镜头和参考文件都可以属于同一份成品。若份数或是否分别交付不确定（如“多做几个版本”），必须先向用户问清，再调用工具。
+
+多份首次调用会返回额度警告，尚未提交。核实需求后，在本批各次调用中带上返回的 `batch_confirmation`。如果发现用户只要一份，改用 1/1 并整合提示词。生成或编辑失败、超时、结果不明时，报告情况；只有用户明确允许才能重试。
+
 用户要生成新镜头或明确指定视频模型时，用 `mo_video_generate`。只写脚本、分镜或提示词时直接交付文字。若用户要依据已有图片或视频生成，将素材传给 `mo_video_edit`，遵循 `mo-video-editing` 的参考写法。
 
 本会话首次生成视频前调用 `mo_media_settings({"kind":"video"})`。固定模型省略 `model`。Auto 从当前 `models` 取真实 ID，详情缺失或 `candidateRevision` 变化时用 `kind`、`model` 查询。遵循 `promptGuide`，仅传 `settings.options` 开放的选项。固定画幅、时长、分辨率由选择器应用。优化开启时补足粗略想法；已有合适成稿直接复用。优化关闭时使用原话，用户要求改写时才改写。
@@ -29,4 +35,4 @@ whenToUse: 无参考素材生成视频时，需要当前上下文中没有的分
 | MiniMax H3 / Highspeed / Lite / Max | 简单镜头写动作与运镜的发生时机。复杂声画可按官方模板，用 `integrated_multimodal_description` 按 `[Shot 1]` 等写可见动作、台词及同步声，`overall_soundscape` 总结环境声，`non_diegetic_music` 描述画外配乐。这些标题属于提示词正文。[H3 文生与关键帧指南](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/references/base-en.txt) |
 | ComfyUI、LocalAI、vLLM-Omni、SGLang、自定义视频接口 | 它们承载不同模型。已知底模时沿用相应模型写法；未知时用清楚的场景和连续动作。参数跟随当前工作流的名称和取值。 |
 
-`needsSettings` 表示尚未生成。用完整设置替换旧配置，或在 `baseRevision` 上应用 `changes` 并清除 `removed`。缺基线时用 `refresh:true`。预检配置不匹配时刷新一次后纠正；上游 404 直接报告。单纯生成由 DSH 展示视频。只有明确要求检查成片时才传 `inspect_result:true`，画面用 `mo_video_read`，声音用 `mo_audio_read`。
+`needsSettings` 表示尚未生成。用完整设置替换旧配置，或在 `baseRevision` 上应用 `changes` 并清除 `removed`。缺基线时用 `refresh:true`。预检不匹配或上游返回 404 时报告错误。单纯生成由 DSH 展示视频。只有明确要求检查成片时才传 `inspect_result:true`，画面用 `mo_video_read`，声音用 `mo_audio_read`。

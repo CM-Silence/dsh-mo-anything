@@ -6,6 +6,12 @@ whenToUse: 文字生成或重做音频时，需要当前上下文中没有的模
 
 # 文字生成音频
 
+## 确定成品数量
+
+按用户要求独立交付的同类成品计数，每次调用填写总数 `output_count` 和本份序号 `output_index`（下例写作“序号/总数”）。“做一段含鸟鸣和雨声的音效”交付一段，填 1/1。“鸟鸣、雨声各做一段”交付两段，各次分别填 1/2、2/2。主体、声音、镜头和参考文件都可以属于同一份成品。若份数或是否分别交付不确定（如“多做几个版本”），必须先向用户问清，再调用工具。
+
+多份首次调用会返回额度警告，尚未提交。核实需求后，在本批各次调用中带上返回的 `batch_confirmation`。如果发现用户只要一份，改用 1/1 并整合提示词。生成或编辑失败、超时、结果不明时，报告情况；只有用户明确允许才能重试。
+
 本会话首次生成音频前调用 `mo_media_settings({"kind":"audio"})`。固定模型省略 `model`。Auto 从 `audioTypeIndexes` 找到任务类型，再用零基索引（或 `all`）从 `models` 取真实 ID。候选详情缺失或 `candidateRevision` 变化时，用 `kind` 和该 ID 查询详情。生成时按 `audioType`、`promptGuide` 和开放的 `options` 调用 `mo_audio_generate`。
 
 优化开启时补足粗略需求，沿用已有成稿和用户指定语言。优化关闭时沿用原话，仅在用户要求时改写。固定的选择器参数由工具应用。用参考音频生成时，用 `mo_audio_edit` 并遵循 `mo-audio-editing` 的指引。
@@ -42,4 +48,4 @@ whenToUse: 文字生成或重做音频时，需要当前上下文中没有的模
 | 腾讯 Mureka v9 | 灵感成歌描述主题和风格；歌词谱曲把词放在开放的 `options.lyrics`。歌词谱曲和纯音乐模式的风格提示词限 1024 字符。[Mureka 调用指南](https://intl.cloud.tencent.com/zh/document/product/1300/85441) |
 | ACE-Step 1.5 | 用 caption 描述曲风、速度、配器、音色和制作质感，歌词用开放的 `options.lyrics` 标明段落。ComfyUI、LocalAI、vLLM-Omni 和自定义预设按实际加载模型及工作流开放的输入填写。[ACE-Step 教程](https://github.com/ace-step/ACE-Step-1.5/blob/main/docs/en/Tutorial.md) |
 
-收到 `needsSettings` 代表尚未提交。完整配置替换旧值；增量按 `baseRevision` 更新 `changes` 并删除 `removed`，缺基线时用 `refresh:true` 重读。参数预检不匹配时刷新一次并纠正。单纯生成由 DSH 展示播放器和文件。只有用户明确要求核对成品时才传 `inspect_result:true`，将返回路径交给 `mo_audio_read`。
+收到 `needsSettings` 代表尚未提交。完整配置替换旧值；增量按 `baseRevision` 更新 `changes` 并删除 `removed`，缺基线时用 `refresh:true` 重读。参数预检不匹配时报告错误。单纯生成由 DSH 展示播放器和文件。只有用户明确要求核对成品时才传 `inspect_result:true`，将返回路径交给 `mo_audio_read`。
