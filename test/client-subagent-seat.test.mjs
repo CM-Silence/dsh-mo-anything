@@ -63,7 +63,7 @@ function loadClientSeat() {
   const slots = {
     inject(_key, callback) { callback(); },
     register(definition, component) {
-      if (definition && definition.id === 'mo-image-model-seat') seat = component;
+      if (definition && definition.id === 'mo-anything-model-seat') seat = component;
       return () => {};
     }
   };

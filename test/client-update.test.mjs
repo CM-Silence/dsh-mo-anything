@@ -218,7 +218,7 @@ test('apply registers the overlay toast host', () => {
   const { registrations } = createHarness();
   const overlay = registrations.find(({ definition }) => definition.name === 'shell.overlay');
   assert.ok(overlay, 'missing shell.overlay registration');
-  assert.equal(overlay.definition.id, 'mo-image-update-toast');
+  assert.equal(overlay.definition.id, 'mo-anything-update-toast');
 });
 
 test('pushing a toast keeps only the newest message', () => {

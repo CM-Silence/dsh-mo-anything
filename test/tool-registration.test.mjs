@@ -75,7 +75,11 @@ test('every media tool registers under the DSH output contract', async (t) => {
   for (const tool of registered.filter(({ name }) => /_(generate|edit)$/.test(name))) {
     const session = {};
     const args = { prompt: 'test', ...editingInputs[tool.name] };
-    await assert.rejects(tool.execute(args, { agent: { session } }), /output_count/);
+    assert.match(tool.parameters.properties.output_count.description, /settings\.outputLimit/);
+    await assert.rejects(tool.execute(args), /output_count/);
+    if (!tool.name.startsWith('mo_image_')) continue;
+    const settings = registered.find(({ name }) => name === 'mo_image_settings');
+    await settings.execute({}, { agent: { session } });
     const warnings = await Promise.all([1, 2].map((index) => tool.execute(
       { ...args, output_count: 2, output_index: index }, { agent: { session }, callId: 'warning-' + index }
     )));

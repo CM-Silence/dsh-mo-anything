@@ -75,7 +75,7 @@ test('settings section icon uses the host icon slot and its size prop', () => {
   const { registrations } = loadClient();
   const icon = registrations.find(({ definition }) => definition.name === 'settings.section.icon');
   assert.ok(icon, 'expected a settings.section.icon registration');
-  assert.equal(icon.definition.id, 'mo-image-models');
+  assert.equal(icon.definition.id, 'mo-anything-image-models');
   const element = icon.component({ size: 16, active: true });
   assert.equal(element.type, 'svg');
   assert.equal(element.props.width, 16);

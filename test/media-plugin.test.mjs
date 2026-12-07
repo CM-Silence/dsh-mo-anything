@@ -109,9 +109,9 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.equal(name, 'dsh-mo-anything');
 
   const config = `${origin}/api/mo-anything/config`;
-  const put = (kind, provider, headers = {}, model = provider.models[0]) => authenticatedFetch(config, {
+  const put = (kind, provider, headers = {}, model = provider.models[0], outputLimit) => authenticatedFetch(config, {
     method: 'PUT', headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify({ kind, config: { providers: [provider], active: { providerId: provider.id, model } } })
+    body: JSON.stringify({ kind, config: { providers: [provider], active: { providerId: provider.id, model }, outputLimit } })
   });
   const discover = (kind, provider) => authenticatedFetch(origin + '/api/mo-anything/models', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -404,7 +404,6 @@ test('the DSH media tools save images, audio, and video in their own directories
   } } };
   assert.equal((await put('video', customImage)).status, 200);
   const customSettings = (await mediaSettings.execute({ kind: 'video' })).video;
-  assert.equal(customSettings.imageInput, 'base64');
   assert.deepEqual(customSettings.imageModes, { first_frame: 1, reference: 30 });
   assert.deepEqual(customSettings.options, { batch: { type: 'number' } });
   const beforeOverride = calls.length;
@@ -418,14 +417,14 @@ test('the DSH media tools save images, audio, and video in their own directories
 
   const jsonOptions = { imageInput: 'json', imageInputJson: '{"inputs":{"image_url":"{{image_data_url}}"}}' };
   assert.equal((await put('video', { ...custom, modelOptions: { 'custom-clip': jsonOptions } })).status, 200);
-  assert.equal((await mediaSettings.execute({ kind: 'video' })).video.imageInput, 'json');
+  assert.ok((await mediaSettings.execute({ kind: 'video' })).video.imageModes.first_frame);
   await videoEdit.execute({ prompt: 'Animate this photo.', images: [picture.path] });
   assert.deepEqual(calls.at(-1).body, { caption: 'Animate this photo.', model: 'custom-clip', inputs: { image_url: `data:image/png;base64,${png}` } });
 
   const customVideoOptions = { ...jsonOptions, videoInput: 'json', videoInputJson: '{"inputs":{"clips":"{{videos_url}}"}}', exposedParams: ['inputs'] };
   assert.equal((await put('video', { ...custom, modelOptions: { 'custom-clip': customVideoOptions } })).status, 200);
   const videoTemplateSettings = (await mediaSettings.execute({ kind: 'video' })).video;
-  assert.equal(videoTemplateSettings.videoInput, 'json');
+  assert.ok(videoTemplateSettings.videoReference.maxCount > 0);
   assert.equal(videoTemplateSettings.options, undefined);
   await videoEdit.execute({ prompt: 'Follow the clip and photo.', images: [picture.path], videos: [referenceUrl] });
   assert.deepEqual(calls.at(-1).body.inputs, { image_url: `data:image/png;base64,${png}`, clips: [referenceUrl] });
@@ -709,21 +708,28 @@ test('the DSH media tools save images, audio, and video in their own directories
   await assert.rejects(videoEdit.execute({ ...clipArgs, videos: ['https://assets.example.com/another.mp4'] }, clipExec), /指纹不一致/);
   assert.equal(calls.length, afterLongSpeech + 2);
 
-  autoVideo.modelOptions[candidate].request.body = '{"backend_model":"{{model}}","description":"{{prompt}}","render_quality":"medium","frame":"{{image}}","reference_video":"{{video}}"}';
+  autoVideo.modelOptions[candidate].request.body = '{"backend_model":"{{model}}","description":"{{prompt}}","render_quality":"low","frame":"{{image}}","reference_video":"{{video}}"}';
+  assert.equal((await put('video', autoVideo, {}, 'auto')).status, 200);
+  assert.equal((await mediaSettings.execute({ kind: 'video', model: candidate }, exec('auto-video-detail-repeat'))).video.unchanged, true);
+  userRequest();
+  const templateUpdated = await videoEdit.execute({ ...clipArgs, options: undefined }, exec('auto-video-template'));
+  assert.equal(templateUpdated.needsSettings, undefined);
+  assert.equal(calls.at(-1).body.backend_model, candidate);
+  assert.equal(calls.at(-1).body.render_quality, 'low');
+
+  delete autoVideo.modelOptions[candidate].exposedParams;
   assert.equal((await put('video', autoVideo, {}, 'auto')).status, 200);
   const updated = await videoEdit.execute(clipArgs, exec('auto-video-changed'));
   assert.equal(updated.needsSettings, true);
   assert.notEqual(updated.settings.changes.candidateRevision, autoCatalog.video.candidateRevision);
-  assert.equal(calls.length, afterLongSpeech + 2);
+  assert.equal(calls.length, afterLongSpeech + 3);
 
-  delete autoVideo.modelOptions[candidate].exposedParams;
-  assert.equal((await put('video', autoVideo, {}, 'auto')).status, 200);
   await assert.rejects(videoEdit.execute(clipArgs), /Unsupported option: render_quality/);
-  assert.equal(calls.length, afterLongSpeech + 2);
+  assert.equal(calls.length, afterLongSpeech + 3);
   const defaultClip = await videoEdit.execute({ model: candidate, prompt: 'Use saved quality.', images: [picture.path] });
   assert.equal(defaultClip.model, candidate);
   assert.equal(calls.at(-1).body.backend_model, candidate);
-  assert.equal(calls.at(-1).body.render_quality, 'medium');
+  assert.equal(calls.at(-1).body.render_quality, 'low');
 
   assert.equal((await put('audio', autoAudio)).status, 200);
   await assert.rejects(audioTool.execute({ model: candidate, prompt: 'Close the door.' }), /fixed the model to multi-voice/);
@@ -755,4 +761,34 @@ test('the DSH media tools save images, audio, and video in their own directories
   await assert.rejects(videoEdit.execute({ prompt: 'Animate the photo', images: [picture.path], model: 'broken' }, exec('failed-clip')),
     /Auto 模型 broken .*（next-clip）/);
   assert.equal(calls.length, beforeFailure + 2);
+
+  const beforeLimitChange = calls.length;
+  const unrestrictedAudio = { prompt: 'Door slam', model: 'second-sound', output_count: undefined, output_index: undefined };
+  const savedLimit = await put('audio', soundChoices, {}, 'auto', false);
+  assert.equal(savedLimit.status, 200);
+  const savedConfig = (await savedLimit.json()).config;
+  assert.equal(savedConfig.audio.outputLimit, false);
+  assert.equal(savedConfig.video.outputLimit, true);
+  const disabledHandoff = await audioTool.execute(unrestrictedAudio, exec('disabled-handoff'));
+  assert.equal(disabledHandoff.needsSettings, true);
+  assert.equal(disabledHandoff.settings.changes.outputLimit, false);
+  assert.equal((await audioTool.execute(unrestrictedAudio, exec('disabled-first'))).model, 'second-sound');
+  assert.equal((await audioTool.execute(unrestrictedAudio, exec('disabled-again'))).model, 'second-sound');
+  assert.equal((await put('audio', soundChoices, {}, 'auto', true)).status, 200);
+  const enabledHandoff = await audioTool.execute(unrestrictedAudio, exec('enabled-handoff'));
+  assert.equal(enabledHandoff.settings.changes.outputLimit, true);
+  await assert.rejects(audioTool.execute(unrestrictedAudio, exec('enabled-missing')), /output_count/);
+  userRequest();
+  assert.ok((await audioTool.execute({ ...unrestrictedAudio, output_count: 2, output_index: 1 }, exec('enabled-batch'))).batch_confirmation);
+  assert.equal(calls.length, beforeLimitChange + 2);
+
+  const imageConfigFile = path.join(home, 'mo-image', 'config.json');
+  const imageSettings = JSON.parse(await readFile(imageConfigFile, 'utf8'));
+  imageSettings.defaults.proactiveRead = true;
+  await writeFile(imageConfigFile, JSON.stringify(imageSettings));
+  const { audio: updatedAudio, video: updatedVideo } = await mediaSettings.execute({ refresh: true }, exec('proactive-read'));
+  assert.equal(updatedAudio.proactiveRead, true);
+  assert.equal(updatedVideo.proactiveRead, true);
+  assert.deepEqual(audioTool.output.render({}, { path: '/audio.mp3' }), []);
+  assert.deepEqual(videoEdit.output.render({}, { path: '/video.mp4' }), []);
 });

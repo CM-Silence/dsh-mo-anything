@@ -39,7 +39,8 @@ const presets = {
   }
 };
 
-function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = video, codexSelector = false, catalogs = presets } = {}) {
+function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = video, codexSelector = false,
+  catalogs = presets, islandForm, imageLoadFailures = 0 } = {}) {
   let definition;
   let current;
   const frames = new Map();
@@ -48,6 +49,7 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
   const writes = [];
   const discoveries = [];
   const workflows = [];
+  const portals = [];
   let config = structuredClone({ audio: audioConfig, video: videoConfig });
   const React = {
     createElement(type, props, ...children) { return { type, props: props || {}, children }; },
@@ -77,6 +79,10 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
     useRef(value) { return React.useState(() => ({ current: value }))[0]; }
   };
   async function fetch(url, options) {
+    if (url === '/api/mo-image/config' && !options.method && imageLoadFailures > 0) {
+      imageLoadFailures--;
+      return Response.json({ error: 'Settings unavailable' }, { status: 503 });
+    }
     if (url === '/api/mo-anything/config') {
       if (options.method === 'PUT') {
         const change = JSON.parse(options.body);
@@ -110,6 +116,7 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
   };
   const documentListeners = new Map();
   const document = {
+    documentElement: { getAttribute(name) { return name === 'data-dsh-go-island-form' ? islandForm : null; } },
     querySelector() { return null; },
     querySelectorAll() { return []; },
     addEventListener(type, listener) { documentListeners.set(type, listener); },
@@ -121,17 +128,21 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
   vm.runInNewContext(source, {
     window, document, fetch, AbortSignal, URL,
     Event: class Event { constructor(type) { this.type = type; } },
-    CustomEvent: class CustomEvent {},
+    CustomEvent: class CustomEvent {
+      constructor(type, { detail } = {}) { this.type = type; this.detail = detail; }
+    },
     setTimeout: () => 0,
     clearTimeout() {}
   });
   const client = definition.factory((name) => name === 'react' ? React
+    : name === 'react-dom' ? { createPortal(node) { portals.push(node); return node; } }
     : name === '@deepseek-ai/dsh-client-ui-primitives' ? { IconChevronDownOutlineRegular: 'NativeChevronDown' } : {});
   client.apply({
     effect() {},
     slots: {
       inject(_name, register) { register(); },
-      register(slot, component) { registrations.push({ slot, component }); }
+      register(slot, component) { registrations.push({ slot, component }); },
+      entries(name) { return registrations.filter(({ slot }) => slot.name === name).map(({ slot }) => ({ options: slot })); }
     }
   });
   function expand(node, path = '') {
@@ -154,7 +165,7 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
     return tree;
   }
   return {
-    registrations, writes, discoveries, workflows, client: client.__test,
+    registrations, writes, discoveries, workflows, portals, client: client.__test,
     clickOutside(target = document.body, point = {}) {
       const path = [];
       for (let node = target; node; node = node.parentElement) path.push(node);
@@ -166,8 +177,9 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
       });
     },
     pressEscape() { window.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {} }); },
-    seat: () => render('mo-image-model-seat', 'conversation.input.right'),
-    settings: (kind) => render('mo-' + kind + '-models', 'settings.section')
+    seat: () => render('mo-anything-model-seat', 'conversation.input.right'),
+    settings: (kind) => render(kind === 'image' ? 'mo-anything-image-models' : 'mo-' + kind + '-models', 'settings.section'),
+    setHostMedia(kind, next) { config[kind] = structuredClone(next); }
   };
 }
 
@@ -201,14 +213,67 @@ function trigger(tree) {
   return list(tree, (node) => node.type === 'button' && 'data-mo-media-trigger' in node.props)[0];
 }
 
-test('all three settings categories have a native slot and icon', () => {
+test('all three editors occupy separate Settings rows with their original labels and icons', () => {
   const { registrations } = loadClient();
   const sections = registrations.filter(({ slot }) => slot.name === 'settings.section');
   assert.deepEqual(sections.map(({ slot }) => slot.label()), ['生图模型', '音频模型', '视频模型']);
+  assert.equal(new Set(sections.map(({ slot }) => slot.id)).size, 3);
   for (const { slot } of sections) {
     const icon = registrations.find((entry) => entry.slot.name === 'settings.section.icon' && entry.slot.id === slot.id);
     assert.equal(icon.component({ size: 20 }).props.width, 20);
   }
+});
+
+test('DSH Go can identify the Anything image settings and picker when the old image plugin registers its slots', () => {
+  const { registrations } = loadClient();
+  const imageRow = registrations.find(({ slot }) => slot.name === 'settings.section' && slot.inject().kind === 'image').slot;
+  const picker = registrations.find(({ slot }) => slot.name === 'conversation.input.right').slot;
+  const legacyRow = { name: 'settings.section', id: 'mo-image-models', label: () => '生图模型' };
+  registrations.push({ slot: legacyRow });
+  assert.notEqual(imageRow.id, legacyRow.id);
+  assert.equal(imageRow.label(), '生图模型 · Anything');
+  assert.equal(picker.id, 'mo-anything-model-seat');
+  assert.equal(picker.label(), '多媒体模型');
+});
+
+test('DSH Go’s individual Settings rows reach each editor and allow an image settings request to be retried', async () => {
+  const { settings } = loadClient({ islandForm: 'page', imageLoadFailures: 1 });
+  const page = () => settings('image');
+  assert.match(text(page()), /正在加载模型/);
+  await tick();
+  assert.match(text(page()), /Settings unavailable/);
+  button(page(), '重试').props.onClick();
+  await tick();
+  assert.equal(page().props['data-mo-media-settings'], 'image');
+  assert.match(text(page()), /Image provider/);
+  assert.equal(settings('audio').props['data-mo-media-settings'], 'audio');
+  await tick();
+  assert.match(text(settings('audio')), /Audio provider/);
+  assert.equal(settings('video').props['data-mo-media-settings'], 'video');
+  assert.match(text(settings('video')), /Video provider/);
+  button(settings('video'), '编辑').props.onClick();
+  assert.equal(list(settings('video'), (node) => node.type === 'form').length, 1);
+});
+
+test('DSH Go chat panel shows the picker in the panel and saves a model added in another view', async () => {
+  const { seat, portals, writes, setHostMedia } = loadClient({ islandForm: 'panel', codexSelector: true });
+  const initial = seat();
+  assert.equal(text(trigger(initial)).trim(), '多媒体模型');
+  assert.equal(portals.length, 0);
+  await tick();
+  setHostMedia('audio', { ...audio, providers: [{ ...audio.providers[0], models: ['audio-1', 'audio-2', 'audio-3'] }] });
+  trigger(seat()).props.onClick();
+  const menu = () => list(seat(), (node) => node.props['data-mo-media-inline-menu'] === '')[0];
+  assert.match(text(menu()), /正在加载模型/);
+  assert.equal(portals.length, 0);
+  await tick();
+  button(menu(), '音频').props.onClick();
+  button(menu(), '模型').props.onClick();
+  assert.ok(button(menu(), 'Audio 3'));
+  button(menu(), 'Audio 3').props.onClick();
+  await tick();
+  assert.deepEqual(writes[0].config.active, { providerId: 'audio1', model: 'audio-3' });
+  assert.equal(menu(), undefined);
 });
 
 test('the icon opens categories, then settings, then the searchable model list', async () => {
@@ -1631,6 +1696,32 @@ test('Codex provider Auto uses the Image picker row and only marks the selected 
   }
 });
 
+test('long Codex provider and model lists have independent 252px scroll areas', async () => {
+  const models = Array.from({ length: 24 }, (_, index) => 'model-' + index);
+  const providers = Array.from({ length: 18 }, (_, index) => ({
+    ...image.providers[0], id: 'provider-' + index, name: 'Provider ' + index, models
+  }));
+  const { seat } = loadClient({ codexSelector: true, imageConfig: {
+    ...image, providers, active: { providerId: providers[0].id, model: models[0] }
+  } });
+  seat();
+  await tick();
+  trigger(seat()).props.onClick();
+  button(seat(), '图像').props.onClick();
+  list(seat(), (node) => node.props.className === 'cmes-modelLink')[0].props.onClick();
+
+  for (const [className, height] of [['cmes-rows', '308px'], ['cmes-list', '348px']]) {
+    const tree = seat();
+    const scroller = list(tree, (node) => node.props.className === className)[0];
+    assert.equal(scroller.props.style.maxHeight, 252);
+    assert.equal(scroller.props.style.overflowY, 'auto');
+    assert.equal(scroller.props.style.overscrollBehavior, 'contain');
+    const popover = list(tree, (node) => 'data-mo-media-codex-popover' in node.props)[0];
+    assert.equal(popover.props.style['--cmes-height'], height);
+    if (className === 'cmes-rows') button(tree, providers.at(-1).name).props.onClick();
+  }
+});
+
 test('Codex shows and saves Auto for audio and video using the current provider catalog', async () => {
   const audioConfig = { ...audio, providers: [{ id: 'empty', name: 'Empty', models: [] }, ...audio.providers] };
   const { seat, writes } = loadClient({ codexSelector: true, audioConfig });
@@ -1988,6 +2079,23 @@ test('Codex other settings share headers and return to the proper panel', async 
 });
 
 for (const codexSelector of [false, true]) {
+  test('other image settings toggle output limits and proactive reading in ' + (codexSelector ? 'Codex' : 'native'), async () => {
+    const { seat } = loadClient({ codexSelector });
+    seat();
+    await tick();
+    trigger(seat()).props.onClick();
+    button(seat(), '图像').props.onClick();
+    if (codexSelector) list(seat(), (node) => node.props['aria-label'] === '其他设置')[0].props.onClick();
+    else button(seat(), '其他设置').props.onClick();
+    const checkbox = (label) => list(seat(), (node) => node.type === 'input' && node.props['aria-label'] === label)[0];
+    assert.equal(checkbox('限制生成数量').props.checked, true);
+    checkbox('限制生成数量').props.onChange({ target: { checked: false } });
+    assert.equal(checkbox('限制生成数量').props.checked, false);
+    assert.equal(checkbox('主动读取').props.checked, false);
+    checkbox('主动读取').props.onChange({ target: { checked: true } });
+    assert.equal(checkbox('主动读取').props.checked, true);
+  });
+
   test('automatic image size disables and greys the preset row in ' + (codexSelector ? 'Codex' : 'native'), async () => {
     const { client, seat } = loadClient({ codexSelector });
     seat();
