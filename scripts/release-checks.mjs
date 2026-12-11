@@ -81,7 +81,13 @@ export function verifyProjectTests(root, { dryRun = false } = {}) {
 export function runNpm(root, args, { capture = false, timeout } = {}) {
   const cli = [process.env.npm_execpath, path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')]
     .find((candidate) => candidate && /\.(?:c?js|mjs)$/i.test(candidate) && existsSync(candidate));
-  const options = { cwd: root, encoding: 'utf8', stdio: capture ? 'pipe' : 'inherit', timeout };
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !/^(?:npm_config_)?(?:(?:https?|all|no)[_-]?)?proxy$/i.test(key)));
+  // Override .npmrc proxy settings for this subprocess and its lifecycle scripts.
+  env.npm_config_proxy = 'null';
+  env.npm_config_https_proxy = 'null';
+  env.NO_PROXY = '*';
+  const options = { cwd: root, encoding: 'utf8', stdio: capture ? 'pipe' : 'inherit', timeout, env };
   if (cli) return spawnSync(process.execPath, [cli, ...args], options);
   // Windows npm is commonly npm.cmd. Current callers pass only fixed npm arguments.
   return spawnSync('npm', args, { ...options, shell: process.platform === 'win32' });

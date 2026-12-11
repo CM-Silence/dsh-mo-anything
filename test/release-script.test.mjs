@@ -243,17 +243,22 @@ test('a refused atomic push rolls back the local tag and retries the same tested
   assert.equal(readFileSync(path.join(root, '.git', 'tested'), 'utf8'), '1.0.1\n1.0.1\n1.0.1\n');
 });
 
-test('missing npm authentication stops before tests, a commit or a tag', (t) => {
+test('npm checks authentication directly before tests, a commit or a tag', (t) => {
   const { root, git, release, version } = releaseFixture(t);
   const stub = path.join(root, '.git', 'npm-stub.cjs');
   writeFileSync(stub, [
     "const args = process.argv.slice(2);",
     "if (args[0] !== 'whoami' || args[args.indexOf('--registry') + 1] !== 'https://registry.npmjs.org/') process.exit(4);",
+    "if (Object.keys(process.env).some(key => /^(?:https?|all)_proxy$/i.test(key))) process.exit(5);",
+    "if (process.env.npm_config_https_proxy !== 'null' || process.env.npm_config_proxy !== 'null' || process.env.NO_PROXY !== '*') process.exit(6);",
     "console.error('npm error code ENEEDAUTH');",
     "process.exit(1);"
   ].join('\n'));
   const original = git(['rev-parse', 'HEAD']);
-  const result = release(['1.0.1', '--publish'], { npm_execpath: stub });
+  const proxy = 'http://proxy.test:8080';
+  const result = release(['1.0.1', '--publish'], {
+    npm_execpath: stub, HTTPS_PROXY: proxy, http_proxy: proxy, ALL_PROXY: proxy, npm_config_https_proxy: proxy
+  });
   assert.equal(result.status, 1, result.output);
   assert.match(result.output, /npm login --registry https:\/\/registry\.npmjs\.org\//);
   assert.equal(version(), '1.0.0');
