@@ -101,6 +101,7 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
       return Response.json({ models: ['local-voice'], allModels: ['local-voice', 'second-voice'],
         filteredCount: 1, names: { 'local-voice': 'Local voice' } });
     }
+    if (url === '/api/mo-image/config' && options.method === 'POST') imageConfig = JSON.parse(options.body).config;
     return Response.json({ config: imageConfig });
   }
   const listeners = new Map();
@@ -213,6 +214,10 @@ function trigger(tree) {
   return list(tree, (node) => node.type === 'button' && 'data-mo-media-trigger' in node.props)[0];
 }
 
+function codexSettingsButton(tree) {
+  return list(tree, (node) => node.type === 'button' && node.props['aria-label'] === '设置')[0];
+}
+
 test('all three editors occupy separate Settings rows with their original labels and icons', () => {
   const { registrations } = loadClient();
   const sections = registrations.filter(({ slot }) => slot.name === 'settings.section');
@@ -305,7 +310,9 @@ test('the icon opens categories, then settings, then the searchable model list',
   tree = seat();
   assert.ok(button(tree, 'Video 1').props['aria-checked']);
   assert.doesNotMatch(text(tree), /Audio 2/);
-  button(tree, '返回').props.onClick();
+  const modelBack = button(tree, '返回');
+  assert.equal(modelBack.props.style.flexShrink, 0);
+  modelBack.props.onClick();
   button(seat(), '视频配置').props.onClick();
   assert.ok(button(seat(), '尺寸'));
   assert.ok(button(seat(), '时长（秒）'));
@@ -489,8 +496,8 @@ test('the picker delegates both video size fields together and saves other optio
   back();
   assert.match(text(button(seat(), '时长（秒）')), /自动/);
   back();
-  button(seat(), '提示词优化').props.onClick();
-  await button(seat(), '关').props.onClick();
+  button(seat(), '提示词预设').props.onClick();
+  await button(seat(), 'AI自动优化').props.onClick();
 
   const provider = writes.at(-1).config.providers[0];
   assert.deepEqual(provider.options, { duration: 8 });
@@ -1359,8 +1366,8 @@ for (const codexSelector of [false, true]) {
     await tick();
     trigger(seat()).props.onClick();
     button(seat(), '音频').props.onClick();
-    if (codexSelector) list(seat(), (node) => node.props['aria-label'] === '其他设置')[0].props.onClick();
-    else button(seat(), '音频配置').props.onClick();
+    if (codexSelector) codexSettingsButton(seat()).props.onClick();
+    button(seat(), '音频配置').props.onClick();
     assert.ok(button(seat(), '音色'));
     assert.doesNotMatch(text(seat()), /说话风格/);
   });
@@ -1617,7 +1624,7 @@ test('image settings hide unsupported capabilities and leave a submenu if its ca
   setCapabilities(null, 'none');
   const current = seat();
   assert.ok(button(current, '模型'));
-  assert.ok(button(current, '提示词优化'));
+  assert.ok(button(current, '提示词预设'));
   assert.doesNotMatch(text(current), /质量|尺寸/);
   assert.equal(list(current, (node) => node.props.role === 'menuitemradio').length, 0);
 });
@@ -1879,7 +1886,7 @@ test('outside whitespace closes Codex submenus and a card without a slider', asy
   seat();
   await tick();
   for (const navigate of [() => {}, browse, () => { browse(); go('Audio provider'); }, options,
-    () => { options(); go('语速'); }, () => go('视频')]) {
+    () => { options(); go('音频配置'); go('语速'); }, () => go('视频')]) {
     trigger(seat()).props.onClick();
     navigate();
     assert.equal(list(seat(), (node) => node.props.role === 'slider').length, 0);
@@ -1931,8 +1938,8 @@ test('picker uses declared roles, groups and field types for a model with nonsta
   rail.props.onKeyDown({ key: 'End', preventDefault() {}, stopPropagation() {} });
   await tick();
   assert.deepEqual(writes.at(-1).config.providers[0].modelOptions['video-1'].options, { fidelity: 'final' });
-  const openSettings = () => list(seat(), (node) => node.props.className === 'cmes-tool cmes-reset')[0].props.onClick();
-  openSettings();
+  codexSettingsButton(seat()).props.onClick();
+  go('视频配置');
   assert.ok(button(seat(), 'Playback ratio'));
   assert.ok(button(seat(), 'Finishing'));
   assert.ok(button(seat(), 'Old quality field'));
@@ -1985,10 +1992,27 @@ test('the category star follows the selected model prompt setting', async () => 
   const hasStar = () => list(button(seat(), '音频'), (node) => node.props.className === 'cmes-rowFast cmes-star').length === 1;
   assert.ok(hasStar());
   button(seat(), '音频').props.onClick();
-  const fast = list(seat(), (node) => node.type === 'button' && node.props['aria-label'] === '提示词优化')[0];
-  assert.equal(fast.props['aria-pressed'], true);
-  await fast.props.onClick();
+  const fast = () => list(seat(), (node) => node.type === 'button' && node.props['aria-label'] === '提示词预设')[0];
+  fast().props.onClick();
+  const back = list(seat(), (node) => 'data-mo-media-back' in node.props)[0];
+  assert.equal(back.props.className, 'cmes-back');
+  assert.equal(back.props.style, undefined);
+  back.props.onClick();
+  fast().props.onClick();
+  const automatic = button(seat(), 'AI自动优化');
+  const sparkle = automatic.children[0].children[0];
+  const gear = button(seat(), '编辑提示词预设').children[0].children[0];
+  assert.equal(sparkle.type, 'svg');
+  assert.equal(gear.type, 'svg');
+  assert.equal(sparkle.props['aria-hidden'], 'true');
+  assert.equal(gear.props['aria-hidden'], 'true');
+  assert.equal(list(sparkle, (node) => node.type === 'path').length, 1);
+  assert.equal(list(gear, (node) => node.type === 'circle').length, 1);
+  assert.equal(automatic.props['aria-checked'], true);
+  await automatic.props.onClick();
+  assert.equal(button(seat(), 'AI自动优化').props['aria-checked'], false);
   clickOutside();
+  trigger(seat()).props.onClick();
   assert.equal(hasStar(), false);
 });
 
@@ -2010,7 +2034,8 @@ test('Codex quality changes persist a real video quality value and keep the othe
   assert.deepEqual(writes[0].config.providers[0].modelOptions['cogvideox-3'].options, { quality: 'quality', duration: 10 });
   assert.equal(rail().props['aria-valuetext'], 'Ultra');
   assert.equal(rail().props['aria-disabled'], undefined);
-  list(seat(), (node) => node.props['aria-label'] === '其他设置')[0].props.onClick();
+  codexSettingsButton(seat()).props.onClick();
+  button(seat(), '视频配置').props.onClick();
   assert.ok(button(seat(), '尺寸'));
   assert.ok(button(seat(), '时长'));
   assert.doesNotMatch(text(seat()), /质量/);
@@ -2040,37 +2065,59 @@ test('image Auto displays a parameter only when a candidate can use it', async (
   assert.ok(button(seat(), '尺寸'));
 });
 
-test('Codex other settings share headers and return to the proper panel', async () => {
+test('Codex settings use separate configuration and other settings pages with shared back buttons', async () => {
   const { seat } = loadClient({ codexSelector: true });
   const one = (match) => list(seat(), match)[0];
   const heading = () => text(one((node) => node.props.className === 'cmes-title'));
-  const back = () => one((node) => 'data-mo-media-back' in node.props).props.onClick();
+  const back = () => {
+    const row = one((node) => 'data-mo-media-back' in node.props);
+    assert.equal(row.props.style, undefined);
+    row.props.onClick();
+  };
   const click = (label) => button(seat(), label).props.onClick();
+  const checkbox = (label) => one((node) => node.props.type === 'checkbox' && node.props['aria-label'] === label);
   seat();
   await tick();
-  for (const [category, submenu, labels] of [
-    ['音频', '语速', ['语速']], ['视频', '尺寸', ['宽高比', '分辨率']]
+  for (const [category, config, submenu, labels] of [
+    ['音频', '音频配置', '语速', ['语速']], ['视频', '视频配置', '尺寸', ['宽高比', '分辨率']]
   ]) {
     trigger(seat()).props.onClick();
     click(category);
     assert.equal(heading(), '');
-    one((node) => node.props['aria-label'] === '其他设置').props.onClick();
+    const gear = codexSettingsButton(seat());
+    assert.equal(gear.props.title, '设置');
+    gear.props.onClick();
+    assert.equal(heading(), '设置');
+    assert.deepEqual(list(seat(), (node) => node.props.role === 'menuitem').map(text).map((label) => label.trim()),
+      [config, '其他设置']);
+    assert.equal(checkbox('限制生成数量'), undefined);
+    click('其他设置');
     assert.equal(heading(), '其他设置');
+    assert.ok(checkbox('限制生成数量'));
+    assert.ok(checkbox('主动读取'));
+    assert.equal(list(seat(), (node) => node.props.role === 'menuitem').length, 0);
+    back();
+    assert.equal(heading(), '设置');
+    click(config);
+    assert.equal(heading(), config);
+    assert.equal(checkbox('主动读取'), undefined);
     click(submenu);
     assert.equal(heading(), submenu);
-    const checkbox = () => one((node) => node.props.type === 'checkbox');
+    const auto = () => one((node) => node.props.type === 'checkbox');
     const control = (label) => one((node) => ['input', 'select'].includes(node.type) && node.props['aria-label'] === label);
     const rows = () => list(seat(), (node) => node.props.style?.opacity === 0.5 &&
       labels.some((label) => list(node, (child) => child.props['aria-label'] === label).length));
-    assert.equal(checkbox().props.checked, false);
-    await checkbox().props.onChange({ target: { checked: true } });
+    assert.equal(auto().props.checked, false);
+    await auto().props.onChange({ target: { checked: true } });
     assert.equal(rows().length, labels.length);
     for (const label of labels) assert.equal(control(label).props.disabled, true);
-    await checkbox().props.onChange({ target: { checked: false } });
+    await auto().props.onChange({ target: { checked: false } });
     assert.equal(rows().length, 0);
     for (const label of labels) assert.equal(control(label).props.disabled, false);
     back();
-    assert.equal(heading(), '其他设置');
+    assert.equal(heading(), config);
+    back();
+    assert.equal(heading(), '设置');
     back();
     assert.ok(one((node) => node.props.role === 'slider'));
     assert.equal(heading(), '');
@@ -2085,8 +2132,8 @@ for (const codexSelector of [false, true]) {
     await tick();
     trigger(seat()).props.onClick();
     button(seat(), '图像').props.onClick();
-    if (codexSelector) list(seat(), (node) => node.props['aria-label'] === '其他设置')[0].props.onClick();
-    else button(seat(), '其他设置').props.onClick();
+    if (codexSelector) codexSettingsButton(seat()).props.onClick();
+    button(seat(), '其他设置').props.onClick();
     const checkbox = (label) => list(seat(), (node) => node.type === 'input' && node.props['aria-label'] === label)[0];
     assert.equal(checkbox('限制生成数量').props.checked, true);
     checkbox('限制生成数量').props.onChange({ target: { checked: false } });
@@ -2106,8 +2153,11 @@ for (const codexSelector of [false, true]) {
     const one = (match) => list(seat(), match)[0];
     trigger(seat()).props.onClick();
     button(seat(), '图像').props.onClick();
-    if (codexSelector) one((node) => node.props['aria-label'] === '其他设置').props.onClick();
-    else button(seat(), '尺寸').props.onClick();
+    if (codexSelector) {
+      codexSettingsButton(seat()).props.onClick();
+      assert.deepEqual(list(seat(), (node) => node.props.className === 'cmes-rowName').map(text), ['尺寸设置', '其他设置']);
+    }
+    button(seat(), codexSelector ? '尺寸设置' : '尺寸').props.onClick();
     const preset = () => button(seat(), '预设');
     const checkbox = (label) => one((node) => node.props.type === 'checkbox' && node.props['aria-label'] === label);
     const auto = () => checkbox('自动尺寸');
@@ -2117,7 +2167,8 @@ for (const codexSelector of [false, true]) {
     assert.deepEqual(auto().props.style, strict().props.style);
     if (codexSelector) {
       assert.equal(text(one((node) => 'data-mo-media-size-value' in node.props)), '2K');
-      assert.equal(text(one((node) => node.props.className === 'cmes-title')), '其他设置');
+      assert.equal(text(one((node) => node.props.className === 'cmes-title')), '尺寸设置');
+      assert.equal(checkbox('限制生成数量'), undefined);
       preset().props.onClick();
       assert.equal(text(one((node) => node.props.className === 'cmes-title')), '预设');
       assert.ok(one((node) => node.props['aria-checked'] === true && node.props.className === 'cmes-model sel'));
@@ -2144,7 +2195,7 @@ test('image preset tiers preserve the localized custom row and its size controls
   trigger(seat()).props.onClick();
   button(seat(), '图像').props.onClick();
   const imageSettings = seat();
-  for (const label of ['模型', '尺寸', '提示词优化']) assert.ok(button(imageSettings, label));
+  for (const label of ['模型', '尺寸', '提示词预设']) assert.ok(button(imageSettings, label));
   assert.doesNotMatch(text(imageSettings), /质量/);
   assert.equal(list(imageSettings, (node) => node.props.role === 'searchbox').length, 0);
   button(seat(), '尺寸').props.onClick();
@@ -2171,4 +2222,56 @@ test('the image size value respects the model control and preserves settings on 
   assert.equal(defaults.aspect, '2:3');
   assert.equal(defaults.tier, '2K');
   assert.equal(defaults.preset, '2K');
+});
+
+test('prompt presets support editing, exclusive selection, toggling off and confirmed deletion', async () => {
+  const promptPresets = { image: [], audio: [{ id: 'a', name: '配音', content: '音频台词' }],
+    video: [{ id: 'v', name: '运镜', content: '镜头推近' }] };
+  const { seat } = loadClient({ imageConfig: { ...image, defaults: { ...image.defaults, promptPresets } } });
+  seat();
+  await tick();
+  const openMenu = (category = '图像') => {
+    trigger(seat()).props.onClick();
+    button(seat(), category).props.onClick();
+    button(seat(), '提示词预设').props.onClick();
+  };
+  const byLabel = (label) => list(seat(), (node) => node.props['aria-label'] === label && node.type === 'button').at(-1);
+  const input = (type, value) => list(seat(), (node) => node.type === type).at(-1).props.onChange({ target: { value } });
+  openMenu();
+  button(seat(), '编辑提示词预设').props.onClick();
+  byLabel('新增预设').props.onClick();
+  const name = '一'.repeat(20);
+  input('input', name + '二');
+  assert.equal(list(seat(), (node) => node.type === 'input').at(-1).props.value, name);
+  input('textarea', 'first line\nsecond line');
+  button(seat(), '保存').props.onClick();
+  await tick();
+  byLabel('编辑').props.onClick();
+  input('input', '人像');
+  button(seat(), '保存').props.onClick();
+  await tick();
+  button(seat(), '关闭').props.onClick();
+  openMenu();
+  button(seat(), '人像').props.onClick();
+  await tick();
+  assert.equal(button(seat(), '人像').props['aria-checked'], true);
+  assert.equal(button(seat(), 'AI自动优化').props['aria-checked'], false);
+  button(seat(), '人像').props.onClick();
+  await tick();
+  assert.equal(button(seat(), '人像').props['aria-checked'], false);
+  button(seat(), '编辑提示词预设').props.onClick();
+  byLabel('删除').props.onClick();
+  button(seat(), '取消').props.onClick();
+  assert.ok(text(seat()).includes('人像'));
+  byLabel('删除').props.onClick();
+  button(seat(), '删除').props.onClick();
+  await tick();
+  assert.equal(list(seat(), (node) => node.type === 'td').length, 0);
+  button(seat(), '关闭').props.onClick();
+  for (const [category, expected] of [['音频', '配音'], ['视频', '运镜']]) {
+    openMenu(category);
+    const names = list(seat(), (node) => node.props.role === 'menuitemradio').map((node) => text(node).trim());
+    assert.deepEqual(names, ['AI自动优化', expected]);
+    trigger(seat()).props.onClick();
+  }
 });
