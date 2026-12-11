@@ -1,6 +1,6 @@
 {
   "name": "dsh-mo-anything",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "DeepSeek Harness plugin for image generation and editing, audio generation, and video generation",
   "type": "module",
   "main": "lib/index.js",
