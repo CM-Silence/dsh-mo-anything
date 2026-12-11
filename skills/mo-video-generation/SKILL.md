@@ -6,6 +6,8 @@ whenToUse: 无参考素材生成视频时，需要当前上下文中没有的分
 
 # 文字生成视频
 
+预设含 {prompt} 时只传填空内容，否则省略。
+
 ## 确定成品数量
 
 先看 `mo_media_settings` 返回的 `outputLimit`。关闭时省略 `output_count`、`output_index` 和 `batch_confirmation`。开启时按以下规则填写。

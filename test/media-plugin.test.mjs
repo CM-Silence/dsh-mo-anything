@@ -325,7 +325,12 @@ test('the DSH media tools save images, audio, and video in their own directories
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       providers: [{ id: 'image', baseUrl, adapter: 'openai-images', optionalKey: true, models: [imageModel] }],
-      active: { providerId: 'image', model: imageModel }, defaults: { auto: true }
+      active: { providerId: 'image', model: imageModel }, defaults: { auto: true,
+        promptPresets: {
+          image: [{ id: 'voice-preset', name: 'Portrait', content: 'An image, never a transcript.' }],
+          audio: [{ id: 'voice-preset', name: 'Narration', content: 'Preset transcript.' },
+            { id: 'voice-slot', name: 'Greeting', content: 'Hello, {prompt}!' }]
+        } }
     })
   });
   assert.equal(imageConfig.status, 200, await imageConfig.text());
@@ -736,6 +741,22 @@ test('the DSH media tools save images, audio, and video in their own directories
   const fixed = await audioTool.execute({ prompt: 'Fixed model.' });
   assert.equal(fixed.model, 'multi-voice');
   assert.deepEqual(calls.at(-1).body, { input: 'Fixed model.' });
+
+  const presetAudio = { ...autoAudio, modelOptions: { ...autoAudio.modelOptions,
+    'multi-voice': { ...autoAudio.modelOptions['multi-voice'], promptPresetId: 'voice-preset', promptOptimization: false } } };
+  assert.equal((await put('audio', presetAudio)).status, 200);
+  const presetSettings = await mediaSettings.execute({ kind: 'audio' });
+  assert.equal(presetSettings.audio.promptPreset.name, 'Narration');
+  for (const args of [{}, { prompt: 'Ignored' }]) {
+    await audioTool.execute(args);
+    assert.equal(calls.at(-1).body.input, 'Preset transcript.');
+  }
+  presetAudio.modelOptions['multi-voice'].promptPresetId = 'voice-slot';
+  assert.equal((await put('audio', presetAudio)).status, 200);
+  assert.equal((await mediaSettings.execute({ kind: 'audio' })).audio.promptPreset.template, 'Hello, {prompt}!');
+  await assert.rejects(audioTool.execute({}), /\{prompt\}/);
+  await audioTool.execute({ prompt: 'Ada' });
+  assert.equal(calls.at(-1).body.input, 'Hello, Ada!');
 
   // The mock server rejects the first model. Only the authorized invocation reaches it.
   const soundModel = autoAudio.modelOptions[candidate];

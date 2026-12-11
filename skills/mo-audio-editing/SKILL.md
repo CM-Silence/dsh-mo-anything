@@ -6,6 +6,8 @@ whenToUse: 基于已有音频生成新音频时，需要当前上下文中没有
 
 # 参考音频生成
 
+预设含 {prompt} 时只传填空内容，否则省略。
+
 ## 确定成品数量
 
 先看 `mo_media_settings` 返回的 `outputLimit`。关闭时省略 `output_count`、`output_index` 和 `batch_confirmation`。开启时按以下规则填写。
