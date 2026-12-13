@@ -51,7 +51,7 @@ function setup(cwd, { vision = true, maxImagesPerMessage = 4 } = {}) {
     }
   };
   const tool = videoReadTool({ get: (name) => services[name] }, {
-    cwd: () => cwd, makeSignal: (exec, ms) => exec.signal || AbortSignal.timeout(ms)
+    directory: cwd, cwd: () => cwd, makeSignal: (exec, ms) => exec.signal || AbortSignal.timeout(ms)
   });
   const exec = { agent: { options: { provider: 'default', model: 'fallback' },
     session: { requestHeader: () => ({ config: { provider: 'routed', model: 'chat' } }) } } };
@@ -101,8 +101,8 @@ test('video reading uses real playback timestamps and bounded DSH image attachme
 
   const localRef = { supportsLocal: true, formats: ['mp4'], maxLocalBytes: 1024 * 1024, maxLocalTotalBytes: 2 * 1024 * 1024 };
   const referencePath = path.join(cwd, input);
-  await assert.rejects(() => readVideoReferences([referencePath], { ...localRef, maxSeconds: 7 }, AbortSignal.timeout(10_000)), /单段参考视频时长/);
-  await assert.rejects(() => readVideoReferences([referencePath, referencePath], { ...localRef, maxTotalSeconds: 15 }, AbortSignal.timeout(10_000)), /本地参考视频总时长/);
+  await assert.rejects(() => readVideoReferences([referencePath], { ...localRef, maxSeconds: 7 }, AbortSignal.timeout(10_000), cwd), /单段参考视频时长/);
+  await assert.rejects(() => readVideoReferences([referencePath, referencePath], { ...localRef, maxTotalSeconds: 15 }, AbortSignal.timeout(10_000), cwd), /本地参考视频总时长/);
 
   const textOnly = setup(cwd, { vision: false });
   assert.equal((await textOnly.run({ input, mode: 'probe' })).blocks.length, 1);

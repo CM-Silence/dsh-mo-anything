@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +8,7 @@ import test from 'node:test';
 import { createGunzip } from 'node:zlib';
 import { mediaProcessRunner, probeMediaDuration } from '../lib/local-media.js';
 import { probeVideo } from '../lib/video-read.js';
+import { toolAssets } from '../lib/reader-manifest.js';
 
 const posixTargets = {
   'linux-x64': { elfMachine: 62 },
@@ -16,10 +17,28 @@ const posixTargets = {
   'darwin-arm64': { machoCpu: 0x0100000c }
 };
 const platform = `${process.platform}-${process.arch}`;
-const supported = platform === 'win32-x64' || Object.hasOwn(posixTargets, platform);
+const legacy = new URL('../vendor/ffmpeg/bin/', import.meta.url);
+const installed = existsSync(new URL(platform + (process.platform === 'win32' ? '/ffmpeg.exe' : '/ffmpeg.gz'), legacy));
 
-test('packaged media binaries match each DSH platform and their extraction manifests', async () => {
-  const base = new URL('../vendor/ffmpeg/bin/', import.meta.url);
+test('reader manifests pin the required files for each supported platform', () => {
+  for (const platform of ['win32-x64', ...Object.keys(posixTargets)]) {
+    for (const tool of ['ffmpeg', 'ffprobe']) {
+      const assets = toolAssets('cache', tool, platform);
+      assert.equal(assets.filter((file) => file.executable).length, 1);
+      for (const asset of assets) {
+        assert.match(asset.sha256, /^[a-f0-9]{64}$/);
+        assert.ok(asset.bytes > 0);
+        assert.ok(asset.parts[0].startsWith(`vendor/ffmpeg/bin/${platform}/`));
+      }
+    }
+  }
+  assert.deepEqual(toolAssets('cache', 'ffprobe', 'unsupported'), []);
+});
+
+test('legacy media binaries match the pinned platform and cache keys', {
+  skip: ![...Object.keys(posixTargets), 'win32-x64'].every((p) => existsSync(new URL(p + '/', legacy)))
+}, async () => {
+  const base = legacy;
   for (const tool of ['ffmpeg', 'ffprobe']) {
     const pe = await readFile(new URL(`win32-x64/${tool}.exe`, base));
     assert.equal(pe.toString('ascii', 0, 2), 'MZ');
@@ -29,7 +48,6 @@ test('packaged media binaries match each DSH platform and their extraction manif
   }
   for (const [target, { elfMachine, machoCpu }] of Object.entries(posixTargets)) {
     const directory = new URL(`${target}/`, base);
-    const manifest = JSON.parse(await readFile(new URL('manifest.json', directory), 'utf8'));
     for (const tool of ['ffmpeg', 'ffprobe']) {
       const source = createReadStream(new URL(`${tool}.gz`, directory));
       const stream = source.pipe(createGunzip());
@@ -42,7 +60,9 @@ test('packaged media binaries match each DSH platform and their extraction manif
         hash.update(chunk);
         bytes += chunk.length;
       }
-      assert.deepEqual({ bytes, sha256: hash.digest('hex') }, manifest[tool], `${target}/${tool}`);
+      const [spec] = toolAssets('cache', tool, target);
+      assert.equal(bytes, spec.bytes);
+      assert.equal(hash.digest('hex'), spec.sha256);
       if (elfMachine) {
         assert.equal(header.readUInt32LE(0), 0x464c457f);
         assert.equal(header[4], 2);
@@ -56,7 +76,7 @@ test('packaged media binaries match each DSH platform and their extraction manif
   }
 });
 
-test('bundled media tools probe, decode and resample with no system FFmpeg on PATH', { skip: !supported }, async (t) => {
+test('legacy media tools probe, decode and resample without system FFmpeg', { skip: !installed }, async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'mo-media-bundle-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH';

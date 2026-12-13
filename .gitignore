@@ -8,6 +8,14 @@ generated-videos/
 .tmp-*/
 node_modules/
 
+# Optional media reader assets from earlier installations
+/audio-models/*/*.onnx*
+/audio-models/*/base-tokens.txt
+/audio-models/*/class_labels_indices.csv
+/audio-models/*/decoder.json
+/vendor/ffmpeg/bin/
+/vendor/ffmpeg/source/
+
 # local-only release helpers (never committed)
 push.js
 push.sh

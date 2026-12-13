@@ -1,13 +1,13 @@
-# Bundled FFmpeg and ffprobe
+# Optional FFmpeg and ffprobe
 
 The plugin starts these programs as local subprocesses. Builds include common audio and video decoders, offline input protocols, format probing, frame extraction and audio resampling. See the [configured components](configure-readers.sh) for the full list.
 
-The package carries Windows x64, macOS x64 and arm64, and Linux x64 and arm64. On macOS and Linux the plugin unpacks each requested executable into its state directory on first use and verifies both the size and SHA-256. The macOS executables use the operating system's libraries. Apple Silicon executables have ad hoc signatures.
+The reader reuses installed tools or requests permission to install the required files for Windows x64, macOS x64 and arm64, or Linux x64 and arm64. Downloads come from the [v0.4.0 build](https://github.com/CM-Silence/dsh-mo-anything/tree/v0.4.0/vendor/ffmpeg/bin) and are verified against the [manifest](../../lib/reader-manifest.js) before use under `$DSH_HOME/mo-anything/media-tools/`. The macOS executables use the operating system's libraries. Apple Silicon executables have ad hoc signatures.
 
 ## Sources and licenses
 
-- FFmpeg 9.0.3 uses [LGPL-2.1-or-later](licenses/COPYING.LGPLv2.1). The [official FFmpeg release](https://ffmpeg.org/download.html) is included as [source](source/ffmpeg-9.0.3.tar.xz) with its [detached signature](source/ffmpeg-9.0.3.tar.xz.asc) and [release key](source/ffmpeg-devel.asc).
-- dav1d 1.5.4 uses [BSD-2-Clause](licenses/dav1d.COPYING) and includes a [patent notice](licenses/dav1d.PATENTS). The [MSYS2 source package](source/dav1d.src.tar.zst) includes the [upstream dav1d source](https://code.videolan.org/videolan/dav1d/-/tree/1.5.4) and the Windows package recipe.
+- FFmpeg 9.0.3 uses [LGPL-2.1-or-later](licenses/COPYING.LGPLv2.1). The [original source directory](https://github.com/CM-Silence/dsh-mo-anything/tree/v0.4.0/vendor/ffmpeg/source) includes the release archive, detached signature, release key and MSYS2 source package for dav1d.
+- dav1d 1.5.4 uses [BSD-2-Clause](licenses/dav1d.COPYING) and includes a [patent notice](licenses/dav1d.PATENTS). The MSYS2 source package includes the [upstream dav1d source](https://code.videolan.org/videolan/dav1d/-/tree/1.5.4) and the Windows package recipe.
 - The Windows binaries include the [MSYS2 UCRT64 libwinpthread runtime](https://packages.msys2.org/package/mingw-w64-ucrt-x86_64-libwinpthread), version `13.0.0.r560.g3197fc7d6-1`. See the [libwinpthread license notices](licenses/libwinpthread.COPYING).
 - Linux x64 statically links musl libc 1.2.4. See the [musl license and notices](licenses/musl.COPYING). Linux arm64 statically links the musl shipped with [Zig 0.17.1](https://ziglang.org/download/). The [Zig license](licenses/zig.COPYING) and [its musl notices](licenses/zig-musl.COPYING) are included.
 
@@ -19,7 +19,7 @@ The package carries Windows x64, macOS x64 and arm64, and Linux x64 and arm64. O
 
 ## Rebuild the packaged tools
 
-Run the commands below from the `vendor/ffmpeg` directory. The number at the end sets the parallel build jobs. Use fresh build directories outside the package before copying the outputs.
+Restore the original `source/` directory from v0.4.0 and create the target directories under `bin/` first. Run the commands below from the `vendor/ffmpeg` directory. The number at the end sets the parallel build jobs. Use fresh build directories outside the package before copying the outputs.
 
 On Windows x64, use MSYS2 UCRT64 with GCC, make, pkgconf, NASM and tar with zstd support. Obtain the pinned [dav1d 1.5.4-1 binary package](https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-dav1d-1.5.4-1-any.pkg.tar.zst) or rebuild it from the included MSYS2 source package.
 
