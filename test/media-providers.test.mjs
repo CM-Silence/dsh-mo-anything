@@ -91,7 +91,25 @@ test('ACE-Step discovers installed models, polls music jobs, and authenticates t
   const failed = mockedProvider('ace-step-music', [
     wrapped({ task_id: 'song' }), wrapped([{ status: 2, task_id: 'song', result: 'out of memory (test-secret)' }])
   ], { model });
-  await assert.rejects(failed.result, ({ message }) => message.includes('out of memory') && !message.includes('test-secret'));
+  await assert.rejects(failed.result, ({ code, message }) =>
+    code === 'task_failed' && message.includes('out of memory') && !message.includes('test-secret'));
+});
+
+test('a provider error code can reject a submission but a polling error does not reopen it', async () => {
+  const error = () => Response.json({ code: 400, error: 'invalid parameter' });
+  const model = 'ace-step-turbo';
+  await assert.rejects(mockedProvider('ace-step-music', [error()], { model }).result, { submissionState: 'rejected' });
+  const query = mockedProvider('ace-step-music', [
+    Response.json({ code: 200, data: { task_id: 'song' } }), error()
+  ], { model });
+  await assert.rejects(query.result, (failure) => {
+    assert.match(failure.message, /invalid parameter/);
+    assert.equal(failure.submissionState, undefined);
+    return true;
+  });
+  await assert.rejects(mockedProvider('minimax-speech', [
+    Response.json({ base_resp: { status_code: 1001 } })
+  ]).result, { submissionState: 'rejected' });
 });
 
 test('LocalAI and vLLM-Omni submit audio generation to their documented endpoints', async () => {
@@ -145,7 +163,7 @@ test('local video presets forward a first frame and retrieve generated video', a
     ]);
     assert.equal(run.calls[3].headers.Authorization, 'Bearer test-secret');
     await assert.rejects(mockedProvider(providerId, [Response.json({ id: 'failed', status: 'failed' })], { model }).result,
-      /job failed/);
+      { code: 'task_failed', submissionState: 'accepted', message: /job failed/ });
   }
 });
 
@@ -765,7 +783,9 @@ test('iFlytek stops collecting at the audio limit and rejects incomplete synthes
   const oversized = run(() => JSON.stringify({ data: { audio: largeAudio, status: 1 } }), 35);
   await assert.rejects(oversized.result, /exceeds 32 MiB/);
   assert.equal(oversized.received(), 33);
-  await assert.rejects(run(() => JSON.stringify({ data: { audio, status: 1 } }), 1).result, /before synthesis completed/);
+  await assert.rejects(run(() => JSON.stringify({ data: { audio, status: 1 } }), 1).result,
+    { message: /before synthesis completed/, submissionState: 'unknown' });
+  await assert.rejects(run(() => JSON.stringify({ code: 10001 }), 1).result, { submissionState: 'rejected' });
   await assert.rejects(run(() => JSON.stringify({ data: { audio: '!', status: 2 } }), 1).result, /invalid audio data/);
   const done = run((index) => JSON.stringify({ data: { audio, status: index + 1 } }), 2);
   assert.equal((await done.result).bytes.toString(), 'aa');

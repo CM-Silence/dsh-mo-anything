@@ -46,6 +46,7 @@ test('the DSH media tools save images, audio, and video in their own directories
         return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(audio);
       }
       if (req.url === '/test/custom-sound') return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(audio);
+      if (req.url === '/test/missing-sound' && body.description === 'Ambiguous') return res.writeHead(503).end();
       if (req.url === '/test/empty-sound') return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end();
       if (['/test/models', '/test/catalog?kind=audio'].includes(req.url)) return res.writeHead(200).end(JSON.stringify({ data: [
         { id: 'local-tts', name: 'Local speech' }, { id: 'second-tts' }
@@ -231,7 +232,6 @@ test('the DSH media tools save images, audio, and video in their own directories
   await assert.rejects(videoTool.execute({ prompt: 'Wind over grass.', options: { ratio: '1280:720' } }, exec('v-fixed')),
     /Media settings mismatch \(not submitted\): Unsupported option/);
   assert.equal(calls.length, 1);
-  userRequest();
   const movie = await videoTool.execute({ prompt: 'Wind over grass.', options: { duration: 7 } }, exec('v'));
   assert.equal(path.dirname(movie.path), path.join(workspace, 'generated-videos'));
   assert.deepEqual(await readFile(movie.path), video);
@@ -260,7 +260,6 @@ test('the DSH media tools save images, audio, and video in their own directories
   const beforeImage = calls.length;
   await assert.rejects(videoEdit.execute({ ...fromImage, image_mode: 'reference' }, exec('v-unsupported')), /不支持此图片用途/);
   assert.equal(calls.length, beforeImage);
-  userRequest();
   const videoImageExec = exec('v-image');
   const [imageMovie, imageReplay] = await Promise.all([
     videoEdit.execute(fromImage, videoImageExec), videoEdit.execute(fromImage, videoImageExec)
@@ -771,7 +770,12 @@ test('the DSH media tools save images, audio, and video in their own directories
   await assert.rejects(audioTool.execute({ prompt: 'Door slam', model: 'broken' }, exec('failed-sound')),
     /Auto 模型 broken .*（second-sound）/);
   await assert.rejects(audioTool.execute({ prompt: 'Door slam', model: 'second-sound' }, exec('unapproved-sound')), /已经尝试过/);
-  assert.equal(calls.length, beforeFailure + 1);
+  await assert.rejects(audioTool.execute({ prompt: 'Door closing', model: 'broken' }, exec('adjusted-sound')),
+    { submissionState: 'rejected', message: /还可重试 2 次/ });
+  await assert.rejects(audioTool.execute({ prompt: 'Ambiguous', model: 'broken' }, exec('unknown-sound')),
+    { submissionState: 'unknown', status: 503 });
+  await assert.rejects(audioTool.execute({ prompt: 'Door closing', model: 'broken' }, exec('duplicate-sound')), /不能重复提交/);
+  assert.equal(calls.length, beforeFailure + 3);
 
   const clipModel = autoVideo.modelOptions[candidate];
   const clipChoices = { ...autoVideo, models: ['broken', 'text-only', 'next-clip'], modelOptions: {
@@ -781,7 +785,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   await mediaSettings.execute({ kind: 'video' }, exec('clip-choices'));
   await assert.rejects(videoEdit.execute({ prompt: 'Animate the photo', images: [picture.path], model: 'broken' }, exec('failed-clip')),
     /Auto 模型 broken .*（next-clip）/);
-  assert.equal(calls.length, beforeFailure + 2);
+  assert.equal(calls.length, beforeFailure + 4);
 
   const beforeLimitChange = calls.length;
   const unrestrictedAudio = { prompt: 'Door slam', model: 'second-sound', output_count: undefined, output_index: undefined };
