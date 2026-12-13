@@ -22,6 +22,8 @@ dsh plugin --profile desktop add dsh-mo-anything
 
 早期从 GitHub 安装的版本也能收到更新提示。通过设置页安装新版时，DSH 会切换到 npm 版。各版本功能见 [更新日志](CHANGELOG.md)。
 
+**从 0.4.0 升级到 0.4.1** 后，插件不再随包提供音视频读取组件。如果需要离线使用，建议在联网时先试一次所需的功能，例如视频抽帧或语音转写，按提示安装缺少的组件。
+
 ## 配置模型
 
 1. 打开「设置」，进入「生图模型」「音频模型」或「视频模型」。
@@ -30,6 +32,10 @@ dsh plugin --profile desktop add dsh-mo-anything
 4. 保存后，点击对话输入框右侧的多媒体图标，选择「图像」「音频」或「视频」，再选择模型。菜单会显示该模型支持的选项，如图片尺寸、语音音色或视频时长。
 
 图像、音频和视频各自保存提供商和当前模型。模型设为「自动」时，对话模型可从当前提供商的模型目录中选择。尺寸、质量、音色、时长等选项也可按模型能力设为「自动」，固定值以选择器设置为准。
+
+「其他设置 → 限制生成数量」默认开启。开启时，生成或编辑按同类成品总数 `output_count` 和序号 `output_index` 计数。数量不清时先询问，多份时工具先返回额度警告，核实后才提交。
+
+在同一条用户消息中，每份成品首次明确失败后，对话模型可根据报错调整输入，用原模型和原序号再试最多 3 次。例如生成 3 张图时，如果只有第 2 张失败，只重试第 2 张。切换模型仍需用户选择。已成功、仍在处理或受理状态不明的任务不会重复提交。图片任务返回 `resume_job_id` 时，可用它继续原任务。
 
 ### DSH Go 手机版
 
@@ -44,7 +50,7 @@ dsh plugin --profile desktop add dsh-mo-anything
 ### 音频和视频
 
 - **语音、音乐和音效**。从相应的预设添加模型，选择器会标明音频类型。豆包、腾讯云和讯飞等预设可能还需要应用 ID 或其他凭据，可点击表单里的「前往获取」。
-- **生成与编辑工具**。纯文本创作用 `mo_audio_generate` 或 `mo_video_generate`，带参考音频用 `mo_audio_edit`，带参考图或视频用 `mo_video_edit`。「其他设置 → 限制生成数量」默认开启。开启时每次填写同类成品总数 `output_count` 和本份序号 `output_index`。数量不清时先询问，多份时工具先返回额度警告，核实后才提交。
+- **生成与编辑工具**。纯文本创作用 `mo_audio_generate` 或 `mo_video_generate`，带参考音频用 `mo_audio_edit`，带参考图或视频用 `mo_video_edit`。
 - **视频参考素材**。图生视频可上传图片，并在对话里说明用作首帧、首尾帧，还是人物、场景或风格参考。0.2.0 起，部分模型也支持参考视频。能否使用本地附件、公网链接或平台素材 ID，由所选模型决定。
 
 #### 本地音视频服务
@@ -66,9 +72,9 @@ dsh plugin --profile desktop add dsh-mo-anything
 
 预设模型的输入和输出设置默认锁定。需要调整某个模型时，在「模型目录」展开该模型，解开对应设置的锁再编辑。
 
-图片、音频和视频各有独立的提示词预设库。打开对应媒体的「提示词预设」即可选择或编辑示例，例如角色三视图、动作拟音或产品环绕展示。升级时，旧版共享预设会复制到三个库，保留原有选择。之后的修改和删除只影响当前媒体。
+打开对应媒体的「提示词设置」，可以单独勾选「AI 提示词优化」，也可以进入「提示词预设」选择预设。再次点击选中的预设即可取消。列表底部的「编辑提示词预设」可以新增、修改或删除预设。图片、音频和视频各有独立的预设库。升级时，旧版共享预设会复制到三个库，保留原有选择。
 
-如果希望沿用原话、台词或歌词，可以在选择器打开「提示词预设」并再次点击已选项以关闭，也可以在对话里明确要求逐字保留。选择自定义预设时，系统默认直接提交预设全文。需要对话模型补充内容时，在预设中写入 `{prompt}`。例如 `水彩插画，主体：{prompt}`。对话模型只填写主体；同一预设中多次出现的占位符会填入相同内容。
+在预设中写入 `{prompt}` 就能同时使用 AI 优化。例如使用 `水彩插画，主体：{prompt}` 时，AI 只优化主体描述，保留预设里的固定文字。多处 `{prompt}` 会填入相同内容。关闭优化可沿用原话、台词或歌词。选中没有 `{prompt}` 的预设时，系统直接提交预设全文，暂时禁用优化。取消该预设或切回含占位符的预设后，开关恢复之前的状态。
 
 ## 在对话中使用
 
@@ -86,9 +92,20 @@ dsh plugin --profile desktop add dsh-mo-anything
 
 ### 读取音频和视频（0.2.0 起）
 
-上传附件后，直接说明要查看的时间范围或内容。视频可以查看时长和分辨率、浏览抽帧概览或检查指定时刻，查看画面需要对话模型支持图片输入。音频可以查找常见环境声或音乐，每次最多 120 秒，也可以用内置的 Whisper Base INT8 转写附件或视频音轨，每次最多 180 秒。转写支持自动识别，或指定中文、英语、日语和韩语。粤语录音可尝试中文模式，转写时可能使用书面中文。
+上传附件后，直接说明要查看的时间范围或内容。视频可以查看时长和分辨率、浏览抽帧概览或检查指定时刻，查看画面需要对话模型支持图片输入。音频可以查找常见环境声或音乐，每次最多 120 秒，也可以用 Whisper Base INT8 转写附件或视频音轨，每次最多 180 秒。转写支持自动识别，或指定中文、英语、日语和韩语。粤语录音可尝试中文模式，转写时可能使用书面中文。
 
-音频分析和视频抽帧在本机执行。Windows x64、macOS Intel／Apple Silicon、Linux x64／ARM64 的安装包已包含所需媒体工具。在支持本地附件路径的 DSH 版本中，可在多媒体模型选择器的「其他设置」开启「主动读取」，允许模型按需查看上传的素材。默认关闭，仍可在对话里明确要求读取。
+音频分析和视频抽帧在本机执行。插件安装和更新时不会下载读取组件。第一次需要某项功能时，插件先检查本机，缺少组件才会通过 DSH 询问你。**同意后只安装本次缺少的组件，并继续读取。** 拒绝或取消不会下载。开启「其他设置 → 主动读取」允许模型按需查看用户上传的素材，安装组件仍需单独同意。
+
+| 功能 | 需要的本地组件 |
+|---|---|
+| 查询音视频时长、编码等元数据 | ffprobe |
+| 浏览视频或定点取帧 | ffprobe、ffmpeg |
+| 识别常见声音 | ffprobe、ffmpeg、sherpa-onnx、Zipformer Small INT8 |
+| 转写语音 | ffprobe、ffmpeg、sherpa-onnx、Whisper Base INT8 |
+
+支持 Windows x64、macOS Intel／Apple Silicon、Linux x64／ARM64。工具和模型从本项目 GitHub 的固定版本获取，下载后校验 SHA-256。安装音频推理运行时需要本机有 npm。已经装好 FFmpeg 时可沿用系统 PATH，或通过 `MO_VIDEO_FFMPEG` 和 `MO_VIDEO_FFPROBE` 指定程序路径。
+
+插件沿用 `$DSH_HOME/mo-anything/media-tools/` 和 `$DSH_HOME/mo-anything/audio-reader-models/`，默认位于用户主目录的 `.dsh` 下。更新后，校验通过的文件会直接复用。旧版插件目录里仍可用的工具和模型文件也会在读取时迁入这些目录。
 
 ## 查看和保存结果
 
@@ -99,10 +116,11 @@ dsh plugin --profile desktop add dsh-mo-anything
 - **设置里找不到插件。** 确认安装命令使用的是当前 DSH 的 profile，然后重新打开 DSH。
 - **服务商返回 401 或 403。** 检查 API 密钥、账号权限和服务地址是否匹配。需要应用 ID 或工作空间地址的预设也要填写对应值。
 - **服务商拒绝生成。** 先看报错中的具体说明，再检查模型 ID、参考素材、尺寸、时长或账号额度。
+- **音视频读取组件安装失败。** 工具和模型下载失败时，检查能否访问 `raw.githubusercontent.com`。若提示 `sherpa-onnx` 安装失败，在运行 DSH 的环境中执行 `npm --version`，确认 npm 可用并检查软件源连接。修复后重新发起读取，插件会再次检查缺少的组件。
 
 ## 许可
 
-插件代码采用 MIT 许可，生图实现源自 `dsh-mo-image`。随包的 Whisper 转写权重采用 MIT，Zipformer 声音分类权重采用 Apache-2.0，FFmpeg 按 LGPL-2.1-or-later 分发。重新分发时请随包保留对应的许可和来源声明，以及 FFmpeg 的对应源码和构建说明。[插件许可](LICENSE) · [第三方声明](THIRD-PARTY-NOTICES.md) · [dsh-mo-image](https://github.com/CM-Silence/dsh-mo-image)
+插件代码采用 MIT 许可，生图实现源自 `dsh-mo-image`。按需安装的 Whisper 转写权重采用 MIT，Zipformer 声音分类权重采用 Apache-2.0，FFmpeg 按 LGPL-2.1-or-later 分发。重新分发时请随包保留对应的许可和来源声明，以及 FFmpeg 的对应源码和构建说明。[插件许可](LICENSE) · [第三方声明](THIRD-PARTY-NOTICES.md) · [dsh-mo-image](https://github.com/CM-Silence/dsh-mo-image)
 
 ## 致谢
 
@@ -110,4 +128,4 @@ dsh plugin --profile desktop add dsh-mo-anything
 - `dsh-video-see` 提供了通过 DSH 原生图片附件回传视频帧的设计参考。读取当前对话模型和服务商的三行代码与该项目一致。[对应源码](https://github.com/HongtaoWang75/dsh-video-see/blob/820f015cd7b498f26b8766c756c8e8768c12bd6c/lib/index.js#L435-L437)
 - `dsh-video-lens` 提供了按镜头切换选帧、结合均匀采样覆盖视频的设计参考。[采样实现](https://github.com/dundunhan/dsh-video-lens/blob/main/src/frames.js)
 - 本地音频读取使用 OpenAI 的 Whisper Base INT8 和 k2-fsa 的 Zipformer Small INT8，通过 `sherpa-onnx` 运行。Whisper 的 INT8 ONNX 版本由 k2-fsa 转换。[模型来源与许可](audio-models/README.md)
-- 音视频探测、解码和抽帧使用 FFmpeg，内置版本使用 dav1d 解码 AV1。[构建与许可](vendor/ffmpeg/README.md)
+- 音视频探测、解码和抽帧使用 FFmpeg，按需安装的版本使用 dav1d 解码 AV1。[构建与许可](vendor/ffmpeg/README.md)
