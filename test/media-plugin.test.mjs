@@ -328,7 +328,8 @@ test('the DSH media tools save images, audio, and video in their own directories
         promptPresets: {
           image: [{ id: 'voice-preset', name: 'Portrait', content: 'An image, never a transcript.' }],
           audio: [{ id: 'voice-preset', name: 'Narration', content: 'Preset transcript.' },
-            { id: 'voice-slot', name: 'Greeting', content: 'Hello, {prompt}!' }]
+            { id: 'voice-slot', name: 'Greeting', content: 'Hello, {prompt}!' }],
+          video: [{ id: 'clip-slot', name: 'Tracking', content: 'Track {prompt}.' }]
         } }
     })
   });
@@ -742,22 +743,44 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.deepEqual(calls.at(-1).body, { input: 'Fixed model.' });
 
   const presetAudio = { ...autoAudio, modelOptions: { ...autoAudio.modelOptions,
-    'multi-voice': { ...autoAudio.modelOptions['multi-voice'], promptPresetId: 'voice-preset', promptOptimization: false } } };
+    'multi-voice': { ...autoAudio.modelOptions['multi-voice'], promptPresetId: 'voice-preset', promptOptimization: true } } };
   assert.equal((await put('audio', presetAudio)).status, 200);
   const presetSettings = await mediaSettings.execute({ kind: 'audio' });
   assert.equal(presetSettings.audio.promptPreset.name, 'Narration');
+  assert.equal(presetSettings.audio.promptOptimization, false);
+  assert.match(presetSettings.audio.promptGuide, /省略 prompt/);
   for (const args of [{}, { prompt: 'Ignored' }]) {
     await audioTool.execute(args);
     assert.equal(calls.at(-1).body.input, 'Preset transcript.');
   }
   presetAudio.modelOptions['multi-voice'].promptPresetId = 'voice-slot';
   assert.equal((await put('audio', presetAudio)).status, 200);
-  assert.equal((await mediaSettings.execute({ kind: 'audio' })).audio.promptPreset.template, 'Hello, {prompt}!');
+  const greeting = (await mediaSettings.execute({ kind: 'audio' })).audio;
+  assert.equal(greeting.promptPreset.template, 'Hello, {prompt}!');
+  assert.equal(greeting.promptOptimization, true);
+  assert.match(greeting.promptGuide, /只优化填入内容/);
+  assert.match(greeting.promptGuide, /逐字稿/);
   await assert.rejects(audioTool.execute({}), /\{prompt\}/);
   await audioTool.execute({ prompt: 'Ada' });
   assert.equal(calls.at(-1).body.input, 'Hello, Ada!');
+  presetAudio.modelOptions['multi-voice'].promptOptimization = false;
+  assert.equal((await put('audio', presetAudio)).status, 200);
+  const verbatim = (await mediaSettings.execute({ kind: 'audio' })).audio;
+  assert.equal(verbatim.promptPreset.template, greeting.promptPreset.template);
+  assert.match(verbatim.promptGuide, /用户原话/);
+  assert.doesNotMatch(verbatim.promptGuide, /只优化填入内容/);
 
-  // The mock server rejects the first model. Only the authorized invocation reaches it.
+  const presetVideo = { ...autoVideo, modelOptions: { ...autoVideo.modelOptions,
+    [candidate]: { ...autoVideo.modelOptions[candidate], promptPresetId: 'clip-slot' } } };
+  assert.equal((await put('video', presetVideo, {}, 'auto')).status, 200);
+  const tracking = (await mediaSettings.execute({ kind: 'video', model: candidate })).video;
+  assert.equal(tracking.promptOptimization, true);
+  assert.match(tracking.promptGuide, /只优化填入内容/);
+  assert.match(tracking.promptGuide, /镜头的变化/);
+  await videoEdit.execute({ model: candidate, prompt: 'a cat', images: [picture.path] });
+  assert.equal(calls.at(-1).body.description, 'Track a cat.');
+
+  // A rejection permits correcting the request on the same model, not switching models.
   const soundModel = autoAudio.modelOptions[candidate];
   const soundChoices = { ...autoAudio, models: ['broken', 'speech', 'second-sound'], modelOptions: {
     broken: { ...soundModel, request: { ...soundModel.request, path: '/missing-sound' } },

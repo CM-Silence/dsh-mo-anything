@@ -218,6 +218,10 @@ function codexSettingsButton(tree) {
   return list(tree, (node) => node.type === 'button' && node.props['aria-label'] === '设置')[0];
 }
 
+function promptOptimization(tree) {
+  return list(tree, (node) => node.props.type === 'checkbox' && node.props['aria-label'] === 'AI 提示词优化')[0];
+}
+
 test('all three editors occupy separate Settings rows with their original labels and icons', () => {
   const { registrations } = loadClient();
   const sections = registrations.filter(({ slot }) => slot.name === 'settings.section');
@@ -496,8 +500,8 @@ test('the picker delegates both video size fields together and saves other optio
   back();
   assert.match(text(button(seat(), '时长（秒）')), /自动/);
   back();
-  button(seat(), '提示词预设').props.onClick();
-  await button(seat(), 'AI自动优化').props.onClick();
+  button(seat(), '提示词设置').props.onClick();
+  await promptOptimization(seat()).props.onChange({ target: { checked: false } });
 
   const provider = writes.at(-1).config.providers[0];
   assert.deepEqual(provider.options, { duration: 8 });
@@ -1624,7 +1628,7 @@ test('image settings hide unsupported capabilities and leave a submenu if its ca
   setCapabilities(null, 'none');
   const current = seat();
   assert.ok(button(current, '模型'));
-  assert.ok(button(current, '提示词预设'));
+  assert.ok(button(current, '提示词设置'));
   assert.doesNotMatch(text(current), /质量|尺寸/);
   assert.equal(list(current, (node) => node.props.role === 'menuitemradio').length, 0);
 });
@@ -1992,25 +1996,31 @@ test('the category star follows the selected model prompt setting', async () => 
   const hasStar = () => list(button(seat(), '音频'), (node) => node.props.className === 'cmes-rowFast cmes-star').length === 1;
   assert.ok(hasStar());
   button(seat(), '音频').props.onClick();
-  const fast = () => list(seat(), (node) => node.type === 'button' && node.props['aria-label'] === '提示词预设')[0];
+  const fast = () => list(seat(), (node) => node.type === 'button' && node.props['aria-label'] === '提示词设置')[0];
   fast().props.onClick();
   const back = list(seat(), (node) => 'data-mo-media-back' in node.props)[0];
   assert.equal(back.props.className, 'cmes-back');
   assert.equal(back.props.style, undefined);
   back.props.onClick();
   fast().props.onClick();
-  const automatic = button(seat(), 'AI自动优化');
-  const sparkle = automatic.children[0].children[0];
+  const rows = list(seat(), (node) => node.props.className === 'cmes-row');
+  assert.deepEqual(rows.map((row) => row.children[0].children[0]), ['AI 提示词优化', '提示词预设']);
+  assert.ok(rows.every((row) => row.children[0].props.className === 'cmes-rowName'));
+  assert.equal(rows[0].children[1].props.type, 'checkbox');
+  assert.match(rows[0].children[1].props['aria-description'], /\{prompt\}/);
+  assert.equal(text(rows[1].children[1]), '未选择');
+  assert.equal(rows[1].children[2].children[0].props.className, 'cmes-iconSmall');
+  assert.doesNotMatch(text(seat()), /编辑提示词预设/);
+  rows[1].props.onClick();
+  assert.equal(promptOptimization(seat()), undefined);
   const gear = button(seat(), '编辑提示词预设').children[0].children[0];
-  assert.equal(sparkle.type, 'svg');
   assert.equal(gear.type, 'svg');
-  assert.equal(sparkle.props['aria-hidden'], 'true');
   assert.equal(gear.props['aria-hidden'], 'true');
-  assert.equal(list(sparkle, (node) => node.type === 'path').length, 1);
   assert.equal(list(gear, (node) => node.type === 'circle').length, 1);
-  assert.equal(automatic.props['aria-checked'], true);
-  await automatic.props.onClick();
-  assert.equal(button(seat(), 'AI自动优化').props['aria-checked'], false);
+  list(seat(), (node) => 'data-mo-media-back' in node.props)[0].props.onClick();
+  assert.equal(promptOptimization(seat()).props.checked, true);
+  await promptOptimization(seat()).props.onChange({ target: { checked: false } });
+  assert.equal(promptOptimization(seat()).props.checked, false);
   clickOutside();
   trigger(seat()).props.onClick();
   assert.equal(hasStar(), false);
@@ -2166,7 +2176,7 @@ for (const codexSelector of [false, true]) {
     assert.equal(preset().props.style, undefined);
     assert.deepEqual(auto().props.style, strict().props.style);
     if (codexSelector) {
-      assert.equal(text(one((node) => 'data-mo-media-size-value' in node.props)), '2K');
+      assert.equal(text(one((node) => 'data-mo-media-choice-value' in node.props)), '2K');
       assert.equal(text(one((node) => node.props.className === 'cmes-title')), '尺寸设置');
       assert.equal(checkbox('限制生成数量'), undefined);
       preset().props.onClick();
@@ -2195,7 +2205,7 @@ test('image preset tiers preserve the localized custom row and its size controls
   trigger(seat()).props.onClick();
   button(seat(), '图像').props.onClick();
   const imageSettings = seat();
-  for (const label of ['模型', '尺寸', '提示词预设']) assert.ok(button(imageSettings, label));
+  for (const label of ['模型', '尺寸', '提示词设置']) assert.ok(button(imageSettings, label));
   assert.doesNotMatch(text(imageSettings), /质量/);
   assert.equal(list(imageSettings, (node) => node.props.role === 'searchbox').length, 0);
   button(seat(), '尺寸').props.onClick();
@@ -2224,7 +2234,63 @@ test('the image size value respects the model control and preserves settings on 
   assert.equal(defaults.preset, '2K');
 });
 
-test('prompt presets support editing, exclusive selection, toggling off and confirmed deletion', async () => {
+for (const [kind, category, codexSelector] of [['image', '图像', false], ['audio', '音频', true], ['video', '视频', false]]) {
+  test(kind + ' keeps the optimization preference independent of the selected prompt preset', async () => {
+    const promptPresets = { [kind]: [
+      { id: 'auto', name: '可填内容', content: '前缀 {prompt} 后缀' },
+      { id: 'fixed', name: '固定内容', content: '原样提交' }
+    ] };
+    const { seat, writes } = loadClient({ codexSelector, imageConfig: { ...image, defaults: { ...image.defaults, promptPresets } } });
+    seat();
+    await tick();
+    const open = () => {
+      trigger(seat()).props.onClick();
+      button(seat(), category).props.onClick();
+      const settings = codexSelector
+        ? list(seat(), (node) => node.type === 'button' && node.props['aria-label'] === '提示词设置')[0]
+        : button(seat(), '提示词设置');
+      settings.props.onClick();
+    };
+    const select = async (name) => {
+      button(seat(), '提示词预设').props.onClick();
+      const items = list(seat(), (node) => node.props.role === 'menuitemradio' || node.props.role === 'menuitem');
+      assert.match(text(items.at(-1)), /编辑提示词预设/);
+      await button(seat(), name).props.onClick();
+      list(seat(), (node) => 'data-mo-media-back' in node.props)[0].props.onClick();
+    };
+    const check = (caption, checked, disabled = false) => {
+      assert.equal(text(button(seat(), '提示词预设').children[1]), caption);
+      assert.equal(promptOptimization(seat()).props.checked, checked);
+      assert.equal(promptOptimization(seat()).props.disabled, disabled);
+    };
+    open();
+    check('未选择', true);
+    assert.doesNotMatch(text(seat()), /可填内容|固定内容/);
+    await select('可填内容');
+    check('可填内容', true);
+    await promptOptimization(seat()).props.onChange({ target: { checked: false } });
+    check('可填内容', false);
+    await select('可填内容');
+    check('未选择', false);
+    await select('可填内容');
+    check('可填内容', false);
+    await promptOptimization(seat()).props.onChange({ target: { checked: true } });
+    check('可填内容', true);
+    if (kind !== 'image') {
+      const { active, providers } = writes.at(-1).config;
+      assert.deepEqual(providers[0].modelOptions[active.model], { promptPresetId: 'auto', promptOptimization: true });
+    }
+    await select('固定内容');
+    check('固定内容', false, true);
+    trigger(seat()).props.onClick();
+    open();
+    check('固定内容', false, true);
+    await select('可填内容');
+    check('可填内容', true);
+  });
+}
+
+test('prompt presets support editing, toggling off and confirmed deletion in a per-media submenu', async () => {
   const promptPresets = { image: [], audio: [{ id: 'a', name: '配音', content: '音频台词' }],
     video: [{ id: 'v', name: '运镜', content: '镜头推近' }] };
   const { seat } = loadClient({ imageConfig: { ...image, defaults: { ...image.defaults, promptPresets } } });
@@ -2233,6 +2299,7 @@ test('prompt presets support editing, exclusive selection, toggling off and conf
   const openMenu = (category = '图像') => {
     trigger(seat()).props.onClick();
     button(seat(), category).props.onClick();
+    button(seat(), '提示词设置').props.onClick();
     button(seat(), '提示词预设').props.onClick();
   };
   const byLabel = (label) => list(seat(), (node) => node.props['aria-label'] === label && node.type === 'button').at(-1);
@@ -2255,7 +2322,21 @@ test('prompt presets support editing, exclusive selection, toggling off and conf
   button(seat(), '人像').props.onClick();
   await tick();
   assert.equal(button(seat(), '人像').props['aria-checked'], true);
-  assert.equal(button(seat(), 'AI自动优化').props['aria-checked'], false);
+  button(seat(), '返回').props.onClick();
+  assert.equal(promptOptimization(seat()).props.checked, false);
+  assert.equal(promptOptimization(seat()).props.disabled, true);
+  button(seat(), '提示词预设').props.onClick();
+  button(seat(), '编辑提示词预设').props.onClick();
+  byLabel('编辑').props.onClick();
+  input('textarea', '画一幅 {prompt} 的人像');
+  await button(seat(), '保存').props.onClick();
+  button(seat(), '关闭').props.onClick();
+  openMenu();
+  assert.equal(button(seat(), '人像').props['aria-checked'], true);
+  button(seat(), '返回').props.onClick();
+  assert.equal(promptOptimization(seat()).props.checked, true);
+  assert.equal(promptOptimization(seat()).props.disabled, false);
+  button(seat(), '提示词预设').props.onClick();
   button(seat(), '人像').props.onClick();
   await tick();
   assert.equal(button(seat(), '人像').props['aria-checked'], false);
@@ -2271,7 +2352,7 @@ test('prompt presets support editing, exclusive selection, toggling off and conf
   for (const [category, expected] of [['音频', '配音'], ['视频', '运镜']]) {
     openMenu(category);
     const names = list(seat(), (node) => node.props.role === 'menuitemradio').map((node) => text(node).trim());
-    assert.deepEqual(names, ['AI自动优化', expected]);
+    assert.deepEqual(names, [expected]);
     trigger(seat()).props.onClick();
   }
 });
