@@ -16,6 +16,12 @@ dsh plugin --profile desktop add dsh-mo-anything
 
 如果同一 profile 已启用 `dsh-mo-image`，先停用它，再启用 Anything。Anything 已包含生图和改图功能，并会沿用 Image 的生图提供商、已保存的凭据和当前选择。
 
+## InfCanvas（可选）
+
+从 Anything 0.5.0 起，可在同一 DSH 配置中另装 [InfCanvas](https://github.com/CM-Silence/dsh-mo-infcanvas)（`dsh-mo-infcanvas`）。在会话的「对话」右侧打开「InfCanvas」，用连线把文字、参考图和生成结果送到其他节点。每个生成节点都能独立选模型、提示词预设和参数，对话里的模型选择保持不变。两个插件的源码目录并列放置时，见[InfCanvas 安装说明](../dsh-mo-infcanvas/README.md)。
+
+搭配 Anything 0.5.1 与 InfCanvas 0.2.0 或更新版本时，可从节点预设列表底部直接进入「编辑提示词预设」。保存后相同媒体类型的节点与对话共享预设库。新图片节点默认不套用对话中选中的预设。画布底部的悬浮助手使用当前对话模型，多媒体模型仍在各个生成节点中选择。
+
 ## 更新
 
 插件从 npm 镜像检查新版。镜像同步后，「设置 → 生图模型」标题旁会显示「有可用更新」。点开查看版本和更新说明，确认后由 DSH 安装。
