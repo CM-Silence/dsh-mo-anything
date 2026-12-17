@@ -82,6 +82,24 @@ test('the DSH media tools save images, audio, and video in their own directories
   await once(server, 'listening');
   const origin = `http://127.0.0.1:${server.address().port}`;
   const presented = [];
+  const attachments = {
+    files: [], images: [], next: 0,
+    async saveImage({ data, mediaType, name }) {
+      const ref = { attachmentId: 'image-' + (++attachments.next), mediaType, bytes: data.length, width: 1, height: 1, name };
+      attachments.images.push(ref);
+      return ref;
+    },
+    async saveFile({ data, name }) {
+      const ref = { attachmentId: 'file-' + (++attachments.next), name, bytes: data.length };
+      attachments.files.push(ref);
+      return ref;
+    },
+    async saveFileStream({ data, name }) {
+      const chunks = [];
+      for await (const chunk of data) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      return attachments.saveFile({ data: Buffer.concat(chunks), name });
+    }
+  };
   const events = new Map();
   let turn = 7;
   const cookie = 'dsh-test-session=valid';
@@ -98,6 +116,7 @@ test('the DSH media tools save images, audio, and video in their own directories
         admit: (req) => req.headers.cookie === cookie ? { peer: owner } : { rejection: 401 }
       };
       if (service === 'credentials') return credentials;
+      if (service === 'attachments') return attachments;
       if (service === 'sessionProjections') {
         return { stateOf: (_session, key) => key === 'workingDirectory' ? workspace : { openTurnStartSeq: 1, lastTurn: turn } };
       }
@@ -199,7 +218,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.ok(concluded.has('a'));
   const audioPreview = audioTool.output.presentationMeta({}, spoken).moAnythingMedia;
   assert.equal(audioPreview.kind, 'audio');
-  assert.deepEqual(audioTool.output.render({}, spoken), []);
+  assert.deepEqual(audioTool.output.render({}, spoken), [{ type: 'text', text: `生成音频本地路径：${spoken.path}` }]);
   const audioLink = `${origin}/api/mo-anything/files/${audioPreview.token}`;
   const playableAudio = await authenticatedFetch(audioLink);
   assert.equal(playableAudio.headers.get('content-type'), 'audio/mpeg');
@@ -243,7 +262,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   const videoPreview = videoTool.output.presentationMeta({}, movie).moAnythingMedia;
   assert.equal(videoPreview.kind, 'video');
   assert.equal(concluded.has('v'), true);
-  assert.deepEqual(videoTool.output.render({}, movie), []);
+  assert.deepEqual(videoTool.output.render({}, movie), [{ type: 'text', text: `生成视频本地路径：${movie.path}` }]);
   const link = `${origin}/api/mo-anything/files/${videoPreview.token}`;
   assert.equal((await fetch(link, { method: 'HEAD' })).status, 401);
   const preview = await authenticatedFetch(link, { headers: { Range: 'bytes=4-7' } });
@@ -837,6 +856,28 @@ test('the DSH media tools save images, audio, and video in their own directories
   const { audio: updatedAudio, video: updatedVideo } = await mediaSettings.execute({ refresh: true }, exec('proactive-read'));
   assert.equal(updatedAudio.proactiveRead, true);
   assert.equal(updatedVideo.proactiveRead, true);
-  assert.deepEqual(audioTool.output.render({}, { path: '/audio.mp3' }), []);
-  assert.deepEqual(videoEdit.output.render({}, { path: '/video.mp4' }), []);
+  assert.deepEqual(audioTool.output.render({}, { path: '/audio.mp3' }), [{ type: 'text', text: '生成音频本地路径：/audio.mp3' }]);
+  assert.deepEqual(videoEdit.output.render({}, { path: '/video.mp4' }), [{ type: 'text', text: '生成视频本地路径：/video.mp4' }]);
+
+  const proactiveAudio = await audioTool.execute({ model: 'second-sound', prompt: 'Proactive speech.', output_count: 1, output_index: 1 }, exec('proactive-audio'));
+  assert.deepEqual(proactiveAudio.file, { attachmentId: proactiveAudio.file.attachmentId, name: path.basename(proactiveAudio.path), bytes: audio.length });
+  assert.ok(proactiveAudio.file.attachmentId);
+  assert.deepEqual(audioTool.output.render({}, proactiveAudio), [
+    { type: 'text', text: `生成音频本地路径：${proactiveAudio.path}` },
+    { type: 'file', attachment: proactiveAudio.file }
+  ]);
+  const proactiveVideo = await videoEdit.execute({ model: 'next-clip', prompt: 'Proactive clip.', images: [picture.path], output_count: 1, output_index: 1 }, exec('proactive-video'));
+  assert.deepEqual(proactiveVideo.file, { attachmentId: proactiveVideo.file.attachmentId, name: path.basename(proactiveVideo.path), bytes: video.length });
+  assert.ok(proactiveVideo.file.attachmentId);
+  assert.deepEqual(videoEdit.output.render({}, proactiveVideo), [
+    { type: 'text', text: `生成视频本地路径：${proactiveVideo.path}` },
+    { type: 'file', attachment: proactiveVideo.file }
+  ]);
+  await tools.get('mo_image_settings').execute({ refresh: true }, exec('proactive-image-settings'));
+  const proactiveImage = await imageTool.execute({ prompt: 'A proactive tree.' }, exec('proactive-image'));
+  assert.ok(proactiveImage.image?.attachmentId);
+  assert.match(proactiveImage.image.mediaType, /^image\//);
+  const proactiveImageBlocks = imageTool.output.render({}, proactiveImage);
+  assert.ok(proactiveImageBlocks.some((block) => block.type === 'text' && block.text.includes(proactiveImage.path)));
+  assert.ok(proactiveImageBlocks.some((block) => block.type === 'image' && block.attachment.attachmentId === proactiveImage.image.attachmentId));
 });

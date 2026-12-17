@@ -119,6 +119,8 @@ dsh plugin --profile desktop add dsh-mo-anything
 
 图片可以在聊天里预览，音频和视频可通过播放器试听或观看，也可以从文件卡打开或下载。生成文件通常保存在会话工作目录下的 `generated-images/`、`generated-audio/` 和 `generated-videos/`。没有会话工作目录时，插件会保存到 `$DSH_HOME/mo-anything/out/` 下的对应子目录。
 
+「主动读取」也会影响生成结果：开启时，生成或修改好的图片会作为图片附件、音频和视频会作为文件附件附在工具结果里进入上下文，同时保留本地路径；关闭时仍会返回本地路径和播放器，模型可按需用 `read_image`、`mo_audio_read` 或 `mo_video_read` 查看。用户上传的音频和视频继续以带本地路径的文件附件进入对话。
+
 ## 常见问题
 
 - **设置里找不到插件。** 确认安装命令使用的是当前 DSH 的 profile，然后重新打开 DSH。
