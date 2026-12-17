@@ -969,6 +969,31 @@ async function saveAndPosted(harness) {
   return JSON.parse(posted[posted.length - 1].body).config;
 }
 
+test('canvas match is opt-in on a locked preset, independently saved, and protected from bulk writes', async () => {
+  const { harness } = await openEditor(PRESET_CONFIG);
+  openModelPanel(harness);
+  const find = (marker, value) => findAll(harness.renderRoot(),
+    node => node.props?.['data-mo-canvas-' + marker] === value)[0];
+  const id = 'gpt-image-2.5-flare';
+  assert.equal(find('mode', id).props.value,'inherit');
+  assert.equal(find('detect', id).props.disabled,false);
+  find('detect', id).props.onClick(fakeEvent());
+  assert.equal(find('mode', id).props.value,'auto');
+  assert.equal(find('field','images').props.value,16);
+  assert.equal(find('field','mask').props.checked,true);
+  assert.equal(find('field','negative').props.checked,false);
+  find('mode', id).props.onChange({target:{value:'manual'}});
+  find('field','images').props.onChange({target:{value:'2'}});
+  find('field','mask').props.onChange({target:{checked:false}});
+  find('batch','image').props.onClick();
+  assert.equal(find('field','images').props.value,2);
+  const config = normalizeConfig(await saveAndPosted(harness));
+  assert.deepEqual(config.providers[0].modelOptions[id].canvasCapabilities,
+    {mode:'manual',generate:true,negative:false,images:2,mask:false,outpaint:true});
+  assert.equal(config.active.model,id);
+});
+
+
 test('预设可分别解锁模型的输入和输出并保存，自配模型默认解锁', async () => {
   const preset = await openEditor(PRESET_CONFIG);
   const harness = preset.harness;

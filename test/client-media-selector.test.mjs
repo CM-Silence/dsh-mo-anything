@@ -1552,6 +1552,25 @@ test('fixed enum choices support deletion, default fallback, restoration, and lo
   assert.equal(entry.options.fps, 30);
 });
 
+test('canvas batch keeps unknown aliases and model parameters on media settings save', async () => {
+  for (const [kind,protocol,label] of [['video','seedance-ark','Seedance 2.5'],['audio','openai-compatible-speech','tts-1']]) {
+    const provider={id:'relay',protocol,name:'Relay',models:['ep-88888','unknown'],
+      names:{'ep-88888':label},baseUrl:'https://example.test/v1',modelOptions:{'ep-88888':{promptOptimization:false}}};
+    const {settings,writes}=loadClient({[kind+'Config']:{providers:[provider],active:{providerId:'relay',model:'ep-88888'}}});
+    const view=()=>settings(kind);
+    view();
+    await tick();
+    button(view(),'编辑').props.onClick();
+    button(view(),'一键配置画布').props.onClick();
+    await list(view(),node=>node.type==='form')[0].props.onSubmit({preventDefault(){}});
+    const saved=writes[0].config.providers[0].modelOptions;
+    assert.equal(saved['ep-88888'].canvasCapabilities.mode,'auto');
+    assert.equal(saved['ep-88888'].promptOptimization,false);
+    assert.equal(saved.unknown?.canvasCapabilities,undefined);
+  }
+});
+
+
 test('one-click configuration assigns the correct defaults to every aliased preset model', async () => {
   const { client } = loadClient();
   for (const preset of Object.values(MEDIA_PRESETS)) {

@@ -2720,6 +2720,7 @@ function modelRowPanelKind(item) {
   const props = item.props || {};
   if (props['data-mo-image-input-settings'] !== undefined) return 'inputSettings';
   if (props['data-mo-image-output-settings'] !== undefined) return 'outputSettings';
+  if (props['data-mo-canvas-settings'] !== undefined) return 'canvasSettings';
   if (props['data-mo-image-output-presets'] !== undefined) return 'outputPresets';
   return String(props.className || '') || String(item.type);
 }
@@ -2751,7 +2752,7 @@ function modelRowPlacement(row) {
 }
 
 test('模型行展开：面板整行铺开，第 1 列只留给拖动把手，列模板归宿主', () => {
-  // 两种来源各测一遍：展开后都是「模型参数」+「输出设置」两块面板；
+  // 两种来源各测一遍，输入、输出和画布能力面板都必须横跨整行。
   // 输出设置里的内容随来源走（两边都是两个预设下拉）。
   const cases = [
     {
@@ -2760,7 +2761,7 @@ test('模型行展开：面板整行铺开，第 1 列只留给拖动把手，�
         id: 'p1', name: 'Relay', baseUrl: 'https://g.example/v1', adapter: 'openai-images',
         models: ['doubao-seedream-4-0-250828'], names: { 'doubao-seedream-4-0-250828': 'Doubao Seedream' }
       },
-      panels: ['outputSettings', 'inputSettings'],
+      panels: ['outputSettings', 'inputSettings', 'canvasSettings'],
       output: 'data-mo-image-output-presets'
     },
     {
@@ -2770,7 +2771,7 @@ test('模型行展开：面板整行铺开，第 1 列只留给拖动把手，�
         customEndpoints: { generate: 'https://g.example/v1/render', edit: '', models: '' },
         models: ['m'], names: {}
       },
-      panels: ['outputSettings', 'inputSettings'],
+      panels: ['outputSettings', 'inputSettings', 'canvasSettings'],
       output: 'data-mo-image-output-presets'
     }
   ];

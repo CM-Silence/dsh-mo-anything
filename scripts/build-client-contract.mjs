@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { createCanvasContract } from '../lib/canvas-capabilities.js';
 import { createMediaModelContract } from '../lib/media-model-contract.js';
 
 const clientPath = new URL('../lib/client.js', import.meta.url);
@@ -20,7 +21,11 @@ export function withMediaModelContract(client) {
   ].join('\n');
   const factory = createMediaModelContract.toString().replaceAll('\r\n', '\n')
     .split('\n').map((line) => line ? '      ' + line : '').join('\n');
-  const block = header + '\n' + factory + '\n    )();\n';
+  const canvas = createCanvasContract.toString().replaceAll('\r\n', '\n')
+    .split('\n').map((line) => line ? '      ' + line : '').join('\n');
+  const block = header + '\n' + factory + '\n    )();\n'
+    + '    const { matchCanvasCapabilities, normalizeCanvasCapabilities, matchCanvasBatch, canvasVideoTransport, canvasRetiredOn, canvasMaxValues } = (\n'
+    + canvas + '\n    )();\n';
   return client.slice(0, start) + (client.includes('\r\n') ? block.replaceAll('\n', '\r\n') : block) + client.slice(end);
 }
 

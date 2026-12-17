@@ -25,6 +25,7 @@
     "cordis.patch.yml",
     "CHANGELOG.md",
     "THIRD-PARTY-NOTICES.md",
+    "CANVAS-CAPABILITIES.md",
     "README.md"
   ],
   "engines": {
