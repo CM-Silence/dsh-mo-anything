@@ -860,6 +860,115 @@ test('custom audio and video use one return format selector and keep parameters 
   }
 });
 
+test('音视频协议地址能命中预设或可直接选择的同址候选，原生返回格式可显式选取', async () => {
+  for (const kind of ['audio', 'video']) {
+    const { settings, discoveries } = loadClient();
+    const view = () => settings(kind);
+    view();
+    await tick();
+    button(view(), '添加模型提供商').props.onClick();
+    button(view(), '自定义模型 API').props.onClick();
+    const find = key => list(view(), node => key in node.props)[0];
+    const address = () => list(view(), node => node.props.type === 'url')[0];
+    const detect = async value => {
+      address().props.onChange({ target: { value } });
+      await find('data-mo-image-detect-protocol').props.onClick();
+    };
+    for (const item of Object.values(MEDIA_PRESETS)) {
+      if (item.kind !== kind || item.setup === 'request' || item.catalogVisible === false) continue;
+      const url = item.baseUrl || item.baseUrlPlaceholder?.replace('{WorkspaceId}', 'test-space') || 'https://api.openai.com/v1';
+      await detect(url + '/');
+      const candidate = list(view(), node => {
+        const key = node.props['data-media-candidate'];
+        return key && (MEDIA_PRESETS[key]?.protocolId || key) === (item.protocolId || item.id);
+      })[0];
+      if (candidate) candidate.props.onClick();
+      assert.equal(find('data-mo-image-protocol').props.value, item.protocolId || item.id, url);
+      const format = list(view(), node => node.props['aria-label'] === '返回格式')[0];
+      assert.equal(format.props.disabled, false, item.id);
+      const values = list(format, node => node.type === 'option').map(node => node.props.value);
+      assert.ok(values.includes(item.outputId), item.id);
+      assert.equal(new Set(values).size, values.length);
+    }
+    assert.equal(discoveries.length, 0);
+    if (kind === 'audio') {
+      await detect('https://OPENSPEECH.bytedance.com:443/api/v3/tts/unidirectional/sse/');
+      assert.notEqual(find('data-mo-image-protocol').props.value, 'doubao-tts-v3');
+      find('data-media-candidate').props.onClick();
+      assert.equal(find('data-mo-image-protocol').props.value, 'doubao-tts-v3');
+      assert.equal(address().props.value, 'https://openspeech.bytedance.com');
+    } else {
+      await detect('http://localhost:8188/reverse/prompt');
+      find('data-media-candidate').props.onClick();
+      assert.equal(find('data-mo-image-protocol').props.value, 'comfyui-video');
+      assert.equal(address().props.value, 'http://localhost:8188/reverse');
+      await detect('https://api.openai.com/v1/videos');
+      find('data-media-candidate').props.onClick();
+      assert.equal(find('data-mo-image-protocol').props.value, 'openai-videos');
+      assert.equal(address().props.value, 'https://api.openai.com/v1');
+    }
+  }
+});
+
+test('先选通用协议再输入模型或地址也能选用对应的提供商参数', async () => {
+  for (const [kind, protocol, url, model, expected] of [
+    ['video', 'runway', 'https://gateway.test', 'seedance2_5', 'runway-seedance'],
+    ['video', 'minimax-video', 'https://gateway.test', 'MiniMax-H3-Lite', 'minimax-video-fast'],
+    ['video', 'vllm-omni-video', 'http://localhost:30010/v1', 'clip', 'sglang-video'],
+    ['audio', 'openai-compatible-speech', 'http://localhost:8880/v1', 'voice', 'kokoro-speech']
+  ]) {
+    const { settings, writes } = loadClient();
+    const view = () => settings(kind);
+    view();
+    await tick();
+    button(view(), '添加模型提供商').props.onClick();
+    button(view(), '自定义模型 API').props.onClick();
+    pickMediaProtocol(view, protocol);
+    const change = (node, value) => node.props.onChange({ target: { value } });
+    change(list(view(), node => node.props.type === 'url')[0], url);
+    button(view(), '添加模型').props.onClick();
+    change(list(view(), node => node.props['aria-label'] === '模型 ID 1')[0], model);
+    assert.equal(list(view(), node => 'data-mo-image-protocol' in node.props)[0].props.value, protocol);
+    await list(view(), node => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+    assert.equal(writes[0].config.providers.at(-1).protocol, expected);
+  }
+});
+
+test('提供商切换为自定义时使用共用协议与返回格式，保留原有地址、参数及旧格式 ID', async () => {
+  for (const [id, protocol, format, options] of [
+    ['kokoro-speech', 'openai-compatible-speech', 'binary', { voice: 'af_bella' }],
+    ['sglang-video', 'vllm-omni-video', 'openai-videos', { fps: 24 }],
+    ['minimax-video-fast', 'minimax-video', 'minimax-video', { resolution: '480P' }],
+    ['runway-seedance', 'runway', 'runway', { duration: 20 }]
+  ]) {
+    const { kind, baseUrl, models } = MEDIA_PRESETS[id];
+    const config = kind === 'audio' ? audio : video;
+    const provider = { ...config.providers[0], protocol: id, presetId: id, baseUrl, options,
+      models: models.length ? models : ['example'], output: { responseType: id } };
+    const { settings, writes } = loadClient({ [kind + 'Config']: { ...config, providers: [provider] } });
+    const view = () => settings(kind);
+    view();
+    await tick();
+    button(view(), '编辑').props.onClick();
+    for (const step of ['idle', 'confirm']) {
+      list(view(), node => node.props['data-mo-image-convert-step'] === step)[0].props.onClick();
+    }
+    const select = list(view(), node => 'data-mo-image-protocol' in node.props)[0];
+    assert.equal(select.props.value, protocol);
+    const output = list(view(), node => node.props['aria-label'] === '返回格式')[0];
+    assert.equal(output.props.value, format);
+    assert.equal(list(output, node => node.type === 'option' && node.props.value === id).length, 0);
+    await list(view(), node => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+    const saved = writes[0].config.providers[0];
+    assert.equal(saved.presetId, '');
+    assert.equal(saved.protocol, id);
+    assert.equal(saved.baseUrl, baseUrl);
+    assert.deepEqual(saved.options, options);
+    assert.deepEqual(saved.output, provider.output);
+    assert.deepEqual(saved.models, provider.models);
+  }
+});
+
 test('custom API forms show the live protocol routes and keep model output inherited by default', async () => {
   for (const [kind, protocol, generate, models] of [
     ['audio', 'openai-compatible-speech', '/audio/speech', '/models'],
@@ -895,7 +1004,7 @@ test('custom API forms show the live protocol routes and keep model output inher
 
     pickMediaProtocol(view, protocol);
     assert.equal(routeHelp(), '请求地址：' + base + generate + '\n获取模型列表：' + (models ? base + models : '不支持'));
-    assert.equal(options()[0], '跟随协议');
+    assert.equal(options()[0], kind === 'audio' ? '跟随协议（文件二进制）' : '跟随协议（Runway）');
     assert.equal(format().props.value, '');
     assert.equal(format().props.disabled, false);
     assert.equal(list(format(), (node) => node.props.value === 'binary').length, kind === 'audio' ? 1 : 0);
@@ -905,6 +1014,9 @@ test('custom API forms show the live protocol routes and keep model output inher
     const output = () => list(view(), (node) => node.props['data-mo-image-output-settings'] === 'gateway-model')[0];
     const modelFormat = () => list(output(), (node) => node.props['aria-label'] === '返回格式')[0];
     assert.equal(modelFormat().props.value, '');
+    const mode = MEDIA_PRESETS[protocol].outputId;
+    change(modelFormat(), mode);
+    assert.equal(modelFormat().props.value, mode);
     assert.equal(text(list(modelFormat(), (node) => node.type === 'option')[0]), '继承提供商设置');
     change(modelFormat(), 'base64');
     change(modelFormat(), '');

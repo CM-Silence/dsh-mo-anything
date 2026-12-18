@@ -133,9 +133,9 @@ test('the DSH media tools save images, audio, and video in their own directories
     method: 'PUT', headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ kind, config: { providers: [provider], active: { providerId: provider.id, model }, outputLimit } })
   });
-  const discover = (kind, provider) => authenticatedFetch(origin + '/api/mo-anything/models', {
+  const discover = (kind, provider, detect = false) => authenticatedFetch(origin + '/api/mo-anything/models', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ kind, provider })
+    body: JSON.stringify({ kind, provider, detect })
   });
   const baseUrl = `${origin}/test`;
   const speech = { id: 'speech', presetId: 'openai-compatible-speech', baseUrl, models: ['local-tts'],
@@ -473,6 +473,18 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.equal(reloaded.config.audio.providers[0].names['local-tts'], 'My local voice');
   await audioTool.execute({ prompt: 'Local defaults.' });
   assert.equal(calls.at(-1).body.voice, 'row-default');
+
+  const detection = await discover('audio', { protocol: 'custom-audio', baseUrl }, true);
+  assert.deepEqual(await detection.json(), {
+    ok: true, protocols: ['openai-compatible-speech'], baseUrl, probe: '/models'
+  });
+  const explicit = { ...speechSetup, output: { responseType: 'minimax-speech' },
+    modelOptions: { 'local-tts': { output: { responseType: 'openai-compatible-speech' } } } };
+  assert.equal((await put('audio', explicit)).status, 200);
+  const restored = (await (await authenticatedFetch(config)).json()).config.audio.providers[0];
+  assert.deepEqual(restored.output, explicit.output);
+  assert.deepEqual(restored.modelOptions['local-tts'].output, explicit.modelOptions['local-tts'].output);
+  assert.deepEqual(await readFile((await audioTool.execute({ prompt: 'Explicit native format.' })).path), audio);
 
   const withOutput = {
     ...custom, request: { ...custom.request, path: '/custom-clips?encoding=base64' },
