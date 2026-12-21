@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import vm from 'node:vm';
+import { createConfigStore, publicConfig, readConfig, saveConfigWithCredentials } from '../lib/config-store.js';
+import { createMediaConfigStore } from '../lib/media-config.js';
 import { MEDIA_PRESETS } from '../lib/media-providers.js';
 import { withMediaModelContract } from '../scripts/build-client-contract.mjs';
 
@@ -40,10 +45,11 @@ const presets = {
 };
 
 function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = video, codexSelector = false,
-  catalogs = presets, islandForm, imageLoadFailures = 0 } = {}) {
+  catalogs = presets, islandForm, failFirstConfig, onConfigWrite, onModels, onConfigure } = {}) {
   let definition;
   let current;
   const frames = new Map();
+  const mounted = new Set();
   const effects = [];
   const registrations = [];
   const writes = [];
@@ -79,8 +85,14 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
     useRef(value) { return React.useState(() => ({ current: value }))[0]; }
   };
   async function fetch(url, options) {
-    if (url === '/api/mo-image/config' && !options.method && imageLoadFailures > 0) {
-      imageLoadFailures--;
+    if (onConfigure && /\/(detect-model-rule|workflow|comfy\/analyze)$/.test(url)) return onConfigure(JSON.parse(options.body));
+    if (onModels && (url.endsWith('/models') || url.endsWith('/detect-protocol'))) return onModels(JSON.parse(options.body));
+    if (onConfigWrite && url.endsWith('/config') && ['POST', 'PUT'].includes(options.method)) {
+      const response = await onConfigWrite(JSON.parse(options.body));
+      if (response) return response;
+    }
+    if (url === failFirstConfig && !options.method) {
+      failFirstConfig = undefined;
       return Response.json({ error: 'Settings unavailable' }, { status: 503 });
     }
     if (url === '/api/mo-anything/config') {
@@ -102,7 +114,8 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
         filteredCount: 1, names: { 'local-voice': 'Local voice' } });
     }
     if (url === '/api/mo-image/config' && options.method === 'POST') imageConfig = JSON.parse(options.body).config;
-    return Response.json({ config: imageConfig });
+    return Response.json({ config: imageConfig, adapters: [{ id: 'openai-images', label: 'OpenAI', supportsModels: true }],
+      providerPresets: ['one', 'two'].map((id) => ({ id, name: id, baseUrl: 'https://example.test', adapter: 'openai-images' })) });
   }
   const listeners = new Map();
   const window = {
@@ -151,6 +164,7 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
     if (node == null || typeof node !== 'object') return node;
     if (typeof node.type === 'function') {
       const key = path + '/' + node.type.name;
+      mounted.add(key);
       if (!frames.has(key)) frames.set(key, { state: [], effects: [] });
       current = frames.get(key);
       current.index = 0;
@@ -161,7 +175,14 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
   }
   function render(id, slotType) {
     const registration = registrations.find(({ slot }) => slot.id === id && slot.name === slotType);
+    mounted.clear();
     const tree = expand(React.createElement(registration.component, registration.slot.inject()), id);
+    // A closed editor unmounts. Reopening it must start from the saved provider.
+    for (const [key, frame] of frames) {
+      if (!key.startsWith(id + '/') || mounted.has(key)) continue;
+      for (const effect of frame.effects) effect?.cleanup?.();
+      frames.delete(key);
+    }
     for (const effect of effects.splice(0)) effect();
     return tree;
   }
@@ -210,6 +231,459 @@ function button(tree, label) {
   return result;
 }
 
+async function settingsHarness(kind, options = {}) {
+  const provider = {
+    id: 'first', name: 'First', baseUrl: 'https://test.example/v1', models: ['model-1'],
+    ...(kind === 'image' ? { adapter: 'openai-images' } :
+      { protocol: kind === 'audio' ? 'openai-compatible-speech' : 'openai-videos' }),
+    ...options.provider
+  };
+  const config = {
+    providers: [provider, { ...provider, id: 'second', name: 'Second', models: ['model-2'] }],
+    active: { providerId: provider.id, model: options.active || provider.models[0] }
+  };
+  const changes = [];
+  const { settings } = loadClient({
+    [kind + 'Config']: config, ...options,
+    onConfigWrite(change) {
+      changes.push(change.config);
+      return options.onConfigWrite?.(change);
+    }
+  });
+  const view = () => settings(kind);
+  const find = (match) => list(view(), match)[0];
+  const field = (label) => find((node) => node.props['aria-label'] === label);
+  const remove = (id) => find((node) => node.props['data-mo-image-delete-provider'] === id);
+  const confirmDelete = (id) => {
+    remove(id).props.onClick();
+    const dialog = find((node) => 'data-mo-image-delete-dialog' in node.props);
+    return list(dialog, (node) => node.type === 'button').at(-1).props.onClick();
+  };
+  const edit = () => button(view(), '编辑').props.onClick();
+  const save = () => button(view(), '保存').props.onClick();
+  const alerts = () => list(view(), (node) => node.props.role === 'alert').map(text);
+  view();
+  await tick();
+  return { view, find, field, remove, confirmDelete, edit, save, alerts, changes };
+}
+
+for (const kind of ['image', 'audio', 'video']) {
+  test(kind + ' remembers provider choices, clears keys and explains missing protocol or URL', async () => {
+    const { view, field, find, save, changes, alerts } = await settingsHarness(kind);
+    button(view(), '添加模型提供商').props.onClick();
+    const id = { image: 'two', audio: 'speech', video: 'movies' }[kind];
+    field('提供商').props.onChange({ target: { value: id } });
+    const key = () => find((node) => node.props.type === 'password');
+    key().props.onChange({ target: { value: 'draft-key' } });
+    button(view(), '自定义模型 API').props.onClick();
+    assert.equal(key().props.value, '');
+    const detect = button(view(), '识别协议');
+    assert.ok(!detect.props.disabled);
+    await detect.props.onClick();
+    assert.match(text(view()), /先填写 API 地址/);
+    assert.ok(!button(view(), '保存').props.disabled);
+    await save();
+    assert.match(alerts().join(), /还没有选择 API 协议/);
+    pickMediaProtocol(view, { image: 'openai-images', audio: 'openai-compatible-speech', video: 'openai-videos' }[kind]);
+    await save();
+    assert.match(alerts().join(), /请填写 API 地址/);
+    assert.equal(changes.length, 0);
+    button(view(), '第三方模型提供商').props.onClick();
+    assert.equal(field('提供商').props.value, id);
+    assert.equal(key().props.value, '');
+    assert.deepEqual(alerts(), []);
+  });
+
+  test(kind + ' confirms preset conversion in the draft and only commits it on save', async () => {
+    const presetId = { image: 'one', audio: 'openai-compatible-speech', video: 'openai-videos' }[kind];
+    const { view, edit, find, field, save, changes } = await settingsHarness(kind, { provider: { presetId } });
+    const step = (value) => find((node) => node.props['data-mo-image-convert-step'] === value);
+    const notice = () => find((node) => 'data-mo-image-converted' in node.props);
+    edit();
+    step('idle').props.onClick();
+    assert.ok(step('confirm'));
+    step('cancel').props.onClick();
+    assert.equal(field('API 协议'), undefined);
+    assert.equal(notice(), undefined);
+    step('idle').props.onClick();
+    step('confirm').props.onClick();
+    assert.match(text(notice()), /保存后生效/);
+    assert.ok(field('API 协议'));
+    assert.equal(field('模型 ID 1').props.value, 'model-1');
+    assert.equal(changes.length, 0);
+    button(view(), '取消').props.onClick();
+    edit();
+    assert.ok(step('idle'));
+    assert.equal(changes.length, 0);
+    step('idle').props.onClick();
+    step('confirm').props.onClick();
+    await save();
+    const saved = changes[0].providers[0];
+    assert.equal(saved.presetId, '');
+    assert.equal(saved.baseUrl, 'https://test.example/v1');
+    assert.deepEqual(saved.models, ['model-1']);
+  });
+
+  test(kind + ' shows actual probe progress, ignores stale results and ranks authentication above missing endpoints', async () => {
+    const calls = [];
+    let release;
+    const { view, find, edit, field } = await settingsHarness(kind, {
+      onModels: ({ probe }) => {
+        calls.push(probe);
+        if (!probe) return Response.json({ probes: ['/models', '/object_info'], credential: 'missing' });
+        if (calls.length === 2) return new Promise((done) => { release = done; });
+        return Response.json({ probe, protocols: [], status: probe === '/models' ? 401 : 404 });
+      }
+    });
+    edit();
+    const detect = () => find((node) => 'data-mo-image-detect-protocol' in node.props);
+    const first = detect().props.onClick();
+    await tick();
+    assert.equal(detect().props.disabled, true);
+    assert.equal(button(view(), '保存').props.disabled, true);
+    assert.match(text(view()), /正在尝试访问 \/models/);
+    const url = find((node) => node.type === 'input' && node.props.value === 'https://test.example/v1');
+    url.props.onChange({ target: { value: 'https://another.example/v1' } });
+    assert.ok(!detect().props.disabled);
+    assert.ok(!button(view(), '保存').props.disabled);
+    release(Response.json({ protocols: [], status: 404 }));
+    await first;
+    assert.equal(calls.length, 2);
+    assert.doesNotMatch(text(view()), /正在尝试访问|该接口/);
+    const selected = field('API 协议').props.value;
+    await detect().props.onClick();
+    assert.equal(field('API 协议').props.value, selected);
+    assert.match(text(view()), /没有可用的 API Key/);
+    assert.deepEqual(calls.slice(-2), ['/models', '/object_info']);
+  });
+
+  test(kind + ' falls back to editable custom routes only when no concrete protocol was selected', async () => {
+    const { view, edit, field, find } = await settingsHarness(kind, {
+      provider: { protocol: '', adapter: '' },
+      onModels: ({ probe }) => Response.json(probe ? { protocols: [], status: 404 } : { probes: ['/models'] })
+    });
+    edit();
+    await button(view(), '识别协议').props.onClick();
+    assert.equal(field('API 协议').props.value, kind === 'image' ? 'custom' : 'custom-' + kind);
+    assert.equal(find((node) => node.props.name === 'route-models').props.value, '/models');
+    assert.match(text(view()), /404/);
+    assert.match(text(view()), /已切到自定义/);
+  });
+
+  test(kind + ' keeps explicit authentication and drops obsolete response settings on successful detection', async () => {
+    const protocol = { image: 'openai-images', audio: 'openai-compatible-speech', video: 'openai-videos' }[kind];
+    const custom = kind === 'image' ? 'custom' : 'custom-' + kind;
+    const legacyOutput = kind === 'image' ? { operations: { generate: { path: '/old', output: 'binary' } } }
+      : { output: { responseType: 'binary' } };
+    const { view, edit, save, field, changes } = await settingsHarness(kind, {
+      provider: { adapter: custom, protocol: custom, presetId: '', auth: { mode: 'basic' },
+        ...legacyOutput, modelOptions: { 'model-1': legacyOutput } },
+      onModels: () => Response.json(kind === 'image' ? { done: true, protocol } : { protocols: [protocol] })
+    });
+    edit();
+    await button(view(), '识别协议').props.onClick();
+    assert.equal(field('API 协议').props.value, protocol);
+    await save();
+    const saved = changes[0].providers[0];
+    assert.equal(saved.protocol, protocol);
+    assert.equal(saved.auth?.mode, 'basic');
+    for (const item of [saved, saved.modelOptions['model-1']]) {
+      assert.equal(item?.output, undefined);
+      assert.equal(item?.operations, undefined);
+    }
+  });
+
+  test(kind + ' configures and locks only newly adopted models, keeping named rows intact', async () => {
+    const { view, edit, field, save, changes } = await settingsHarness(kind, {
+      provider: { names: { 'model-1': 'Original' }, modelOptions: { 'model-1': { locked: { input: true } } } },
+      onModels: () => Response.json({
+        models: ['model-1', 'extra'], names: { 'model-1': 'Remote', extra: 'Extra model' },
+        detectedSnapshots: { extra: { matched: true, fields: { prompt: { path: 'prompt' } } } }
+      })
+    });
+    edit();
+    assert.equal(button(view(), '一键配置所有模型').props.disabled, true);
+    await button(view(), '获取可用模型').props.onClick();
+    const dialog = list(view(), (node) => node.props.role === 'dialog')[0];
+    list(dialog, (node) => node.props.type === 'checkbox' && !node.props.checked)[0].props.onChange();
+    button(view(), '更新列表').props.onClick();
+    field('模型选项 2').props.onClick({ currentTarget: { focus() {} } });
+    const input = list(view(), (node) => 'data-mo-image-input-settings' in node.props)[0];
+    assert.equal(button(input, '一键配置').props.disabled, true);
+    assert.equal(button(view(), '一键配置所有模型').props.disabled, true);
+    await save();
+    const saved = changes[0].providers[0];
+    assert.deepEqual(saved.names, { 'model-1': 'Original', extra: 'Extra model' });
+    assert.deepEqual(saved.modelOptions['model-1'].locked, { input: true });
+    const extra = saved.modelOptions.extra;
+    if (kind === 'image') assert.equal(extra.fields.prompt.path, 'prompt');
+    else {
+      assert.equal(extra.locked.input, true);
+      if (kind === 'audio') assert.equal(extra.options.voice, 'alloy');
+      else assert.equal(extra.options.duration, 4);
+    }
+  });
+
+  test(kind + ' blocks early saves while parsing and ignores workflow replies after model rename', async () => {
+    let finish;
+    const protocol = kind === 'image' ? 'comfyui' : 'comfyui-' + kind;
+    const workflow = '{"1":{"class_type":"Text","inputs":{"text":"{{prompt}}","volume":0.75}}}';
+    const { view, edit, field, find, alerts, save, changes } = await settingsHarness(kind, {
+      provider: { protocol, adapter: protocol, presetId: '', modelOptions: { 'model-1': { workflow } } },
+      onConfigure: () => new Promise((done) => { finish = done; })
+    });
+    edit();
+    const expand = () => field('模型选项 1').props.onClick({ currentTarget: { focus() {} } });
+    expand();
+    const pending = button(view(), '解析工作流').props.onClick();
+    assert.equal(button(view(), '保存').props.disabled, true);
+    await find((node) => node.type === 'form').props.onSubmit({ preventDefault() {} });
+    assert.equal(changes.length, 0);
+    assert.ok(!field('模型 ID 1').props.disabled);
+    field('模型 ID 1').props.onChange({ target: { value: 'renamed' } });
+    expand();
+    assert.ok(!button(view(), '保存').props.disabled);
+    assert.ok(!button(view(), '解析工作流').props.disabled);
+    finish(Response.json({ error: 'stale workflow' }, { status: 500 }));
+    await pending;
+    assert.doesNotMatch(text(view()), /stale workflow/);
+    await save();
+    assert.deepEqual(alerts(), []);
+    assert.equal(changes[0].providers[0].modelOptions.renamed.workflow, workflow);
+  });
+
+  test(kind + ' keeps model settings through an empty ID, a temporary collision and a reorder', async () => {
+    const entry = { locked: { input: true }, canvasCapabilities: { mode: 'auto' } };
+    const { field, edit, save, changes } = await settingsHarness(kind, { provider: {
+      models: ['first-id', 'other'], names: { 'first-id': 'Model A', other: 'Model B' },
+      modelOptions: { 'first-id': entry, other: { locked: { output: true } } }
+    } });
+    edit();
+    const rename = (row, value) => field('模型 ID ' + row).props.onChange({ target: { value } });
+    field('模型选项 1').props.onClick({ currentTarget: { focus() {} } });
+    rename(1, 'other');
+    assert.equal(field('模型选项 1').props['aria-expanded'], false);
+    rename(1, '');
+    rename(2, '');
+    field('调整模型顺序 2').props.onKeyDown({ key: 'ArrowUp', preventDefault() {}, stopPropagation() {} });
+    rename(1, 'renamed-b');
+    rename(2, 'renamed-a');
+    await save();
+    const saved = changes[0].providers[0];
+    assert.deepEqual(saved.models, ['renamed-b', 'renamed-a']);
+    assert.deepEqual(saved.names, { 'renamed-b': 'Model B', 'renamed-a': 'Model A' });
+    assert.deepEqual(saved.modelOptions['renamed-a'].locked, entry.locked);
+    assert.deepEqual(saved.modelOptions['renamed-a'].canvasCapabilities, entry.canvasCapabilities);
+    assert.deepEqual(saved.modelOptions['renamed-b'].locked, { output: true });
+  });
+
+  test(kind + ' keeps model settings across protocol changes and clears response overrides', async () => {
+    const entry = {
+      locked: { input: true }, canvasCapabilities: { mode: 'auto' },
+      ...(kind === 'image' ? { operations: { generate: { output: 'openai-images' } } } :
+        { promptOptimization: false, output: { responseType: 'binary' } })
+    };
+    const { view, edit, save, changes } = await settingsHarness(kind, { provider: { modelOptions: { 'model-1': entry } } });
+    edit();
+    pickMediaProtocol(view, kind === 'image' ? 'custom' : 'custom-' + kind);
+    pickMediaProtocol(view, { image: 'openai-images', audio: 'openai-compatible-speech', video: 'openai-videos' }[kind]);
+    await save();
+    const saved = changes[0].providers[0].modelOptions['model-1'];
+    assert.deepEqual(saved?.locked, entry.locked);
+    assert.deepEqual(saved.canvasCapabilities, entry.canvasCapabilities);
+    assert.equal(saved.promptOptimization, entry.promptOptimization);
+    assert.equal(saved.operations, undefined);
+    assert.equal(saved.output, undefined);
+  });
+
+  test(kind + ' reopens saved model inputs, locks and credentials through the host config store', async (t) => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'mo-settings-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const secrets = new Map();
+    const credentials = () => ({
+      set: (ref, value) => secrets.set(ref, value),
+      resolve: (ref) => ({ value: secrets.get(ref) }),
+      describe: (ref) => ({ configured: secrets.has(ref), source: 'store' })
+    });
+    const openStore = () => kind === 'image'
+      ? createConfigStore({ configFile: path.join(directory, 'image.json'), ensureDirs() {}, logHost() {}, credentialsAccessor: credentials })
+      : createMediaConfigStore({ directory, credentials, log() {} });
+    const onConfigWrite = async ({ config }) => {
+      const store = openStore();
+      const saved = kind === 'image' ? await publicConfig(store, await saveConfigWithCredentials(store, config))
+        : await store.save(kind, config);
+      return Response.json({ config: saved });
+    };
+    const read = async () => {
+      const store = openStore();
+      return kind === 'image' ? publicConfig(store, await readConfig(store)) : (await store.get())[kind];
+    };
+    const inputs = { image: { fields: { prompt: { path: 'caption' } } }, audio: { options: { speed: 1.25 } },
+      video: { options: { duration: 8 } } }[kind];
+    const entry = { ...inputs, locked: { quality: true }, canvasCapabilities: { mode: 'auto' } };
+    const first = await settingsHarness(kind, { active: 'auto', onConfigWrite, provider: { modelOptions: { 'model-1': entry } } });
+    first.edit();
+    pickMediaProtocol(first.view, kind === 'image' ? 'custom' : 'custom-' + kind);
+    first.field('模型 ID 1').props.onChange({ target: { value: '  new-id  ' } });
+    first.field('显示名称 1').props.onChange({ target: { value: 'New model' } });
+    pickMediaProtocol(first.view, { image: 'openai-images', audio: 'openai-compatible-speech', video: 'openai-videos' }[kind]);
+    first.find((node) => node.props.type === 'password').props.onChange({ target: { value: 'temporary-test-key' } });
+    await first.save();
+    assert.deepEqual(first.alerts(), []);
+    const saved = await read();
+    assert.deepEqual(saved.active, { providerId: 'first', model: 'auto' });
+    assert.deepEqual(saved.providers[0].modelOptions, { 'new-id': entry });
+    assert.doesNotMatch(JSON.stringify(saved), /temporary-test-key/);
+    const reopened = await settingsHarness(kind, { [kind + 'Config']: saved, onConfigWrite });
+    reopened.edit();
+    assert.equal(reopened.field('模型 ID 1').props.value, 'new-id');
+    assert.equal(reopened.field('显示名称 1').props.value, 'New model');
+    const key = reopened.find((node) => node.props.type === 'password');
+    assert.equal(key.props.value, '');
+    assert.match(key.props.placeholder, /已保存/);
+    await reopened.save();
+    assert.deepEqual(reopened.alerts(), []);
+    assert.doesNotMatch(JSON.stringify(reopened.changes), /temporary-test-key/);
+    assert.deepEqual(await read(), saved);
+  });
+
+  test(kind + ' keeps Auto only while the selected provider has models', async () => {
+    const { field, edit, save, changes } = await settingsHarness(kind, { active: 'auto' });
+    edit();
+    field('模型 ID 1').props.onChange({ target: { value: '  ' } });
+    await save();
+    assert.deepEqual(changes[0].active, { providerId: 'second', model: 'model-2' });
+  });
+
+  test(kind + ' settings wait for confirmation, keep drafts on failure and report each error once', async () => {
+    let resolve;
+    const pending = () => new Promise((done) => { resolve = done; });
+    const { view, edit, save, field, remove, confirmDelete, alerts, changes } =
+      await settingsHarness(kind, { onConfigWrite: pending });
+    const failure = () => Response.json({ error: 'Write failed' }, { status: 503 });
+    edit();
+    field('模型 ID 1').props.onChange({ target: { value: 'edited' } });
+    const firstSave = button(view(), '保存').props.onClick;
+    firstSave();
+    firstSave();
+    await tick();
+    assert.equal(changes.length, 1);
+    assert.equal(remove('second').props.disabled, true);
+    assert.equal(button(view(), '编辑').props.disabled, true);
+    assert.equal(button(view(), '添加模型提供商').props.disabled, true);
+    resolve(failure());
+    await tick();
+    assert.deepEqual(alerts(), ['Write failed']);
+    assert.equal(field('模型 ID 1').props.value, 'edited');
+
+    confirmDelete('second');
+    await tick();
+    assert.equal(remove('second').props.disabled, true);
+    resolve(failure());
+    await tick();
+    assert.ok(remove('second'));
+    assert.deepEqual(alerts(), ['Write failed']);
+    assert.equal(field('模型 ID 1').props.value, 'edited');
+
+    confirmDelete('second');
+    await tick();
+    resolve();
+    await tick();
+    assert.equal(remove('second'), undefined);
+    assert.deepEqual(alerts(), []);
+    assert.equal(field('模型 ID 1').props.value, 'edited');
+    save();
+    await tick();
+    resolve();
+    await tick();
+    assert.equal(field('模型 ID 1'), undefined);
+    assert.deepEqual(changes.at(-1).providers.map((item) => item.models), [['edited']]);
+  });
+}
+
+test('image model adoption waits for pending rule configuration before saving', async () => {
+  let finish;
+  const { view, edit, save, changes } = await settingsHarness('image', {
+    onModels: () => Response.json({ models: ['extra'] }),
+    onConfigure: () => new Promise((done) => { finish = done; })
+  });
+  edit();
+  await button(view(), '获取可用模型').props.onClick();
+  list(view(), (node) => node.props.type === 'checkbox' && !node.props.checked)[0].props.onChange();
+  button(view(), '更新列表').props.onClick();
+  assert.equal(button(view(), '保存').props.disabled, true);
+  await save();
+  assert.equal(changes.length, 0);
+  finish(Response.json({ rules: { extra: {} }, fields: { extra: { prompt: { path: 'caption' } } } }));
+  await tick();
+  await save();
+  assert.equal(changes[0].providers[0].modelOptions.extra.fields.prompt.path, 'caption');
+});
+
+test('switching an image provider away from a legacy custom protocol persists the new choice', async () => {
+  const { view, edit, save, changes } = await settingsHarness('image', {
+    provider: { protocol: 'custom', adapter: 'custom', presetId: '' }
+  });
+  edit();
+  pickMediaProtocol(view, 'openai-images');
+  await save();
+  const provider = changes[0].providers[0];
+  assert.equal(provider.adapter, 'openai-images');
+  assert.equal(provider.protocol, 'openai-images');
+});
+
+for (const [kind, protocol] of [['audio', 'elevenlabs'], ['video', 'runway']]) {
+  test(kind + ' discards previous protocol candidates after the model list changes', async () => {
+    const { find, view, edit, field } = await settingsHarness(kind, {
+      onModels: () => Response.json({ protocols: [protocol], baseUrl: 'https://other.example' })
+    });
+    edit();
+    const selected = field('API 协议').props.value;
+    await button(view(), '识别协议').props.onClick();
+    const choice = () => find((node) => node.props['data-media-candidate'] === protocol);
+    const stale = choice();
+    assert.ok(stale);
+    field('模型 ID 1').props.onChange({ target: { value: 'updated-model' } });
+    assert.equal(choice(), undefined);
+    stale.props.onClick();
+    assert.equal(field('API 协议').props.value, selected);
+    assert.equal(field('模型 ID 1').props.value, 'updated-model');
+    assert.equal(find((node) => node.props.type === 'url').props.value, 'https://test.example/v1');
+  });
+}
+
+test('provider status includes required extra credentials even when the primary key is present', async () => {
+  const preset = MEDIA_PRESETS['tencent-tts'];
+  for (const configured of [false, true]) {
+    const { find } = await settingsHarness('audio', { provider: {
+      protocol: preset.id, presetId: preset.id, models: preset.models, baseUrl: preset.baseUrl,
+      keyConfigured: true, credentials: { secretId: configured }
+    } });
+    const dot = find((node) => node.props.className?.includes('credentialDot'));
+    assert.equal(dot.props['aria-label'] === '可用', configured);
+    if (!configured) assert.match(dot.props['aria-label'], /Secret ?ID/i);
+  }
+});
+
+test('saved key and extra credential hints follow the same provider origin', async () => {
+  const preset = MEDIA_PRESETS['tencent-tts'];
+  const { edit, find } = await settingsHarness('audio', { provider: {
+    protocol: preset.id, presetId: preset.id, models: preset.models, baseUrl: preset.baseUrl,
+    keyConfigured: true, credentials: { secretId: true }
+  } });
+  edit();
+  const savedHints = () => [
+    find((node) => node.props.type === 'password'),
+    list(find((node) => node.props['data-mo-image-credential'] === 'secretId'), (node) => node.type === 'input')[0]
+  ].map((node) => node.props.placeholder.includes('已保存'));
+  const setUrl = (value) => find((node) => node.props.type === 'url').props.onChange({ target: { value } });
+  assert.deepEqual(savedHints(), [true, true]);
+  setUrl('https://another.example/v1');
+  assert.deepEqual(savedHints(), [false, false]);
+  setUrl(preset.baseUrl + '/other');
+  assert.deepEqual(savedHints(), [true, true]);
+});
+
 function trigger(tree) {
   return list(tree, (node) => node.type === 'button' && 'data-mo-media-trigger' in node.props)[0];
 }
@@ -245,16 +719,22 @@ test('DSH Go can identify the Anything image settings and picker when the old im
   assert.equal(picker.label(), '多媒体模型');
 });
 
-test('DSH Go’s individual Settings rows reach each editor and allow an image settings request to be retried', async () => {
-  const { settings } = loadClient({ islandForm: 'page', imageLoadFailures: 1 });
-  const page = () => settings('image');
-  assert.match(text(page()), /正在加载模型/);
-  await tick();
-  assert.match(text(page()), /Settings unavailable/);
-  button(page(), '重试').props.onClick();
-  await tick();
-  assert.equal(page().props['data-mo-media-settings'], 'image');
-  assert.match(text(page()), /Image provider/);
+test('DSH Go settings show loading again during retry and then reach each editor', async () => {
+  for (const kind of ['image', 'audio', 'video']) {
+    const failFirstConfig = kind === 'image' ? '/api/mo-image/config' : '/api/mo-anything/config';
+    const { settings } = loadClient({ islandForm: 'page', failFirstConfig });
+    const page = () => settings(kind);
+    assert.match(text(page()), /正在加载模型/);
+    await tick();
+    assert.match(text(page()), /Settings unavailable/);
+    button(page(), '重试').props.onClick();
+    assert.match(text(page()), /正在加载模型/);
+    assert.doesNotMatch(text(page()), /Settings unavailable/);
+    await tick();
+    assert.equal(page().props['data-mo-media-settings'], kind);
+    assert.match(text(page()), new RegExp(kind + ' provider', 'i'));
+  }
+  const { settings } = loadClient({ islandForm: 'page' });
   assert.equal(settings('audio').props['data-mo-media-settings'], 'audio');
   await tick();
   assert.match(text(settings('audio')), /Audio provider/);
@@ -641,6 +1121,9 @@ test('video setup exposes the local workflow and custom API editors through the 
   labeled('模型选项 1').props.onClick({ currentTarget: { focus() {} } });
   assert.match(text(form()), /\{\{prompt\}\}/);
   assert.equal(list(form(), (node) => 'data-mo-image-input-settings' in node.props).length, 1);
+  assert.equal(controls('textarea')[0].props.disabled, true);
+  list(form(), (node) => 'data-mo-image-params-lock' in node.props)[0].props.onClick();
+  assert.equal(controls('textarea')[0].props.disabled, false);
   change(controls('textarea')[0], workflow);
   const inputSection = () => list(form(), (node) => 'data-mo-image-input-settings' in node.props)[0];
   await button(inputSection(), '解析工作流').props.onClick();
@@ -682,6 +1165,7 @@ test('video setup exposes the local workflow and custom API editors through the 
   assert.deepEqual(local.modelOptions['local-video'].output, { responseType: 'url', responsePath: 'outputs.2.video.0.url' });
   assert.deepEqual(local.modelOptions['local-video'].exposedParams, ['1.volume']);
   assert.deepEqual(local.modelOptions['local-video'].lockedParams, ['1.volume']);
+  assert.deepEqual(local.modelOptions['local-video'].locked, { input: false, output: false });
   assert.equal(Object.hasOwn(local.modelOptions['local-video'], 'workflowParams'), false);
   assert.equal(local.names['local-video'], 'Local video');
 
@@ -733,8 +1217,10 @@ test('video setup exposes the local workflow and custom API editors through the 
   assert.equal(inherited.props.disabled, true);
   await button(form(), '一键配置所有模型').props.onClick();
   assert.match(text(form()), /已填充 1 个模型的输入设置/);
+  assert.equal(button(panel().children[0], '一键配置').props.disabled, true);
+  list(panel().children[0], (node) => 'data-mo-image-params-lock' in node.props)[0].props.onClick();
   await button(panel().children[0], '一键配置').props.onClick();
-  assert.match(text(panel()), /已保留当前输入设置/);
+  assert.match(text(list(form(), (node) => 'data-rule-notice' in node.props)[0]), /已保留当前输入设置/);
   const table = () => list(panel(), (node) => node.props['data-param-table'] === 'common')[0];
   const rowField = (label) => list(table(), (node) => node.props['aria-label'] === label)[0];
   const modelBox = () => list(panel(), (node) => node.props['data-param-box'] === 'model')[0];
@@ -765,7 +1251,7 @@ test('video setup exposes the local workflow and custom API editors through the 
   change(rowField('类型 2'), 'json');
   change(rowField('默认值 2'), '{"image": "{{image}}", "duration": 5, "loop": false}');
   await button(panel().children[0], '一键配置').props.onClick();
-  assert.match(text(panel()), /已保留当前输入设置/);
+  assert.match(text(list(form(), (node) => 'data-rule-notice' in node.props)[0]), /已保留当前输入设置/);
   button(panel(), 'JSON 请求体').props.onClick();
   const rawBody = list(panel(), (node) => node.props['aria-label'] === 'JSON 请求体')[0];
   const payload = JSON.parse(rawBody.props.value);
@@ -1120,9 +1606,9 @@ test('preset models share the input/output sections and apply defaults without o
     assert.equal(inputLock().props['aria-pressed'], 'true');
     assert.equal(outputLock().props['aria-pressed'], 'true');
     assert.equal(button(input().children[0], '一键配置').props.disabled, true);
-    await button(settings(kind), '一键配置所有模型').props.onClick();
-    assert.match(text(settings(kind)), /都上锁了/);
+    assert.equal(button(settings(kind), '一键配置所有模型').props.disabled, true);
     inputLock().props.onClick();
+    assert.equal(button(settings(kind), '一键配置所有模型').props.disabled, false);
     outputLock().props.onClick();
     const commonRows = () => list(inputBox('common'), (node) => node.props['data-param-field'] === 'lock');
     assert.ok(commonRows().length);
@@ -1171,10 +1657,18 @@ test('preset models share the input/output sections and apply defaults without o
       assert.equal(list(input(), (node) => node.props['aria-label'] === '时长（秒）')[0].props.type, 'number');
       list(ratio, (node) => node.props.type === 'radio')[1].props.onChange();
     }
+    const section = { open: false };
+    await button(input().children[0], '一键配置').props.onClick({ currentTarget: { closest: () => section } });
+    assert.equal(section.open, false);
+    const notice = () => list(settings(kind), (node) => 'data-rule-notice' in node.props)[0];
+    assert.match(text(notice()), /已填充模型的输入设置/);
+    assert.equal(inputLock().props['aria-pressed'], 'true');
+    assert.equal(outputLock().props['aria-pressed'], 'false');
+    assert.equal(button(input().children[0], '一键配置').props.disabled, true);
+    assert.equal(button(settings(kind), '一键配置所有模型').props.disabled, true);
+    inputLock().props.onClick();
     await button(input().children[0], '一键配置').props.onClick();
-    assert.match(text(input()), /已填充模型的输入设置/);
-    await button(input().children[0], '一键配置').props.onClick();
-    assert.match(text(input()), /已保留当前输入设置/);
+    assert.match(text(notice()), /已保留当前输入设置/);
     outputLock().props.onClick();
     const control = list(output(), (node) => node.type === 'select')[0];
     if (kind === 'audio') assert.equal(list(format(), (node) => node.props.type === 'radio')[0].props.disabled, false);
@@ -1249,11 +1743,13 @@ test('ComfyUI audio and video catalogs fetch live models and parse individual wo
     assert.match(text(dialog), /Local voice/);
     for (let index = 1; index <= 2; index++) {
       list(tree(), (node) => node.props['aria-label'] === '模型选项 ' + index)[0].props.onClick({ currentTarget: { focus() {} } });
-      const input = list(tree(), (node) => 'data-mo-image-input-settings' in node.props)[0];
-      assert.doesNotMatch(text(input), /一键配置/);
-      const parse = button(input, '解析工作流');
-      assert.equal(parse.props.disabled, index === 2);
+      const input = () => list(tree(), (node) => 'data-mo-image-input-settings' in node.props)[0];
+      assert.doesNotMatch(text(input()), /一键配置/);
+      assert.equal(button(input(), '解析工作流').props.disabled, true);
       if (index === 1) {
+        list(input(), (node) => 'data-mo-image-params-lock' in node.props)[0].props.onClick();
+        const parse = button(input(), '解析工作流');
+        assert.equal(parse.props.disabled, false);
         await parse.props.onClick();
         const parameter = list(tree(), (node) => node.props['aria-label'] === '默认值 2')[0];
         assert.equal(parameter.props.value, '0.75');
