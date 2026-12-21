@@ -71,7 +71,8 @@ async function generateWith(t, activeModel, providerOverrides) {
   const tools = [];
   const mod = await import('../lib/index.js?auto-' + activeModel + '-' + Math.random().toString(36).slice(2));
   const host = fakeContext(tools);
-  mod.apply(host);
+  // The fetch spy below counts generation requests, including on slow test runs.
+  mod.apply(host, { update: { skipCheck: true } });
   const generate = tools.find((tool) => tool.name === 'mo_image_generate');
   const edit = tools.find((tool) => tool.name === 'mo_image_edit');
   const settings = tools.find((tool) => tool.name === 'mo_image_settings');
