@@ -133,9 +133,9 @@ test('the DSH media tools save images, audio, and video in their own directories
     method: 'PUT', headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ kind, config: { providers: [provider], active: { providerId: provider.id, model }, outputLimit } })
   });
-  const discover = (kind, provider, detect = false) => authenticatedFetch(origin + '/api/mo-anything/models', {
+  const discover = (kind, provider, detect = false, probe) => authenticatedFetch(origin + '/api/mo-anything/models', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ kind, provider, detect })
+    body: JSON.stringify({ kind, provider, detect, probe })
   });
   const baseUrl = `${origin}/test`;
   const speech = { id: 'speech', presetId: 'openai-compatible-speech', baseUrl, models: ['local-tts'],
@@ -478,6 +478,22 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.deepEqual(await detection.json(), {
     ok: true, protocols: ['openai-compatible-speech'], baseUrl, probe: '/models'
   });
+  const step = (probe) => discover('audio', { protocol: 'custom-audio', baseUrl }, true, probe);
+  const upstreamBefore = calls.length;
+  const plan = await (await step('')).json();
+  assert.deepEqual(plan.probes, ['/models', '/v1/models', '/object_info', '/openapi.json']);
+  assert.equal(plan.credential, 'missing');
+  assert.equal((await step('/generate')).status, 400);
+  assert.equal(calls.length, upstreamBefore, 'neither the plan nor an unknown probe should contact the provider');
+  const hit = await (await step('/models')).json();
+  assert.deepEqual(hit.protocols, ['openai-compatible-speech']);
+  assert.equal(hit.fallback, true);
+  assert.equal(hit.shape, 'openai-data');
+  assert.equal(calls.length, upstreamBefore + 1);
+  assert.equal(calls.at(-1).url, '/test/models');
+  const miss = await (await step('/object_info')).json();
+  assert.equal(miss.status, 404);
+  assert.equal(calls.length, upstreamBefore + 2);
   const explicit = { ...speechSetup, output: { responseType: 'minimax-speech' },
     modelOptions: { 'local-tts': { output: { responseType: 'openai-compatible-speech' } } } };
   assert.equal((await put('audio', explicit)).status, 200);
