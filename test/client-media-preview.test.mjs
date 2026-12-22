@@ -12,12 +12,19 @@ const metadata = (kind, id, durationSeconds) => ({ moAnythingMedia: { kind, toke
 function loadPreviewSlot(request = async () => new Response('{}', { status: 503 })) {
   let definition;
   let slot;
+  let seat;
+  const attributes = new Map();
+  const title = { setAttribute: (key, value) => attributes.set(key, value), removeAttribute: key => attributes.delete(key) };
   let stateIndex = 0;
   const state = [];
   const effects = [];
   vm.runInNewContext(code, {
     window: { __ModuleLoader__: { load(module) { definition = module; } } },
-    document: { styleSheets: [], adoptedStyleSheets: [], querySelector() { return null; }, querySelectorAll() { return []; } },
+    CSS: { escape: value => value },
+    document: { styleSheets: [], adoptedStyleSheets: [], querySelector(selector) {
+      if (selector === '[data-chat-call-id="v"]') return { querySelector: () => title };
+      return null;
+    }, querySelectorAll() { return []; } },
     fetch: request,
     setTimeout: () => 0, clearTimeout() {},
     AbortController, AbortSignal
@@ -40,11 +47,38 @@ function loadPreviewSlot(request = async () => new Response('{}', { status: 503 
       inject: (_name, register) => register(),
       register(entry, render) {
         if (entry.name === 'conversation.chat.turnTail') slot = { render, order: entry.order, ...entry.inject() };
+        if (entry.name === 'conversation.input.right') seat = render;
+        assert.notEqual(entry.id, 'mo-anything-poll-retries');
       }
     }
   });
-  return { ...slot, effects };
+  return { ...slot, effects, seat, attributes };
 }
+
+for (const [name, label] of [
+  ['mo_image_generate', 'media.retryImage'], ['mo_image_edit', 'media.retryImage'],
+  ['mo_video_generate', 'media.retryVideo'], ['mo_audio_edit', 'media.retryAudio']
+]) test(name + ' shows retries in the running tool title and clears when the call settles', async () => {
+  let url;
+  const { seat, effects, t, attributes } = loadPreviewSlot(async path => {
+    url = path;
+    return Response.json({ attempt: 1, limit: 5 });
+  });
+  const root = { phase: 'start', name, callId: 'v' };
+  let notify;
+  const source = { getSnapshot: () => [{ root }], subscribe(fn) { notify = fn; return () => {}; } };
+  const useChat = select => select({ timeline: { turnOrder: [1] }, nodes: { turnDataSource: () => source } });
+  const outer = seat({ sessionId: 's', useChat, useSessions: select => select({}), t });
+  outer.tag(outer.props);
+  const cleanup = effects[0]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(url, '/api/mo-anything/poll-retry/' + encodeURIComponent('["s","v"]'));
+  assert.equal(attributes.get('data-mo-retry'), label + ' (1/5)');
+  delete root.phase;
+  notify();
+  assert.equal(attributes.size, 0);
+  cleanup();
+});
 
 test('the chat tail plays settled audio and nested video results without an assistant link', () => {
   const { render, order, t } = loadPreviewSlot();

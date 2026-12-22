@@ -51,7 +51,31 @@ test('the DSH media tools save images, audio, and video in their own directories
       if (['/test/models', '/test/catalog?kind=audio'].includes(req.url)) return res.writeHead(200).end(JSON.stringify({ data: [
         { id: 'local-tts', name: 'Local speech' }, { id: 'second-tts' }
       ] }));
-      if (['/test/text_to_video', '/test/image_to_video'].includes(req.url)) return res.writeHead(200).end(JSON.stringify({ id: 'task-a' }));
+      if (['/test/text_to_video', '/test/image_to_video'].includes(req.url)) {
+        const id = ['poll-error', 'download-error', 'partial-download'].includes(body.promptText) ? body.promptText : 'task-a';
+        return res.writeHead(200).end(JSON.stringify({ id }));
+      }
+      if (req.url === '/test/tasks/poll-error' || req.url === '/unavailable.mp4') {
+        return res.writeHead(403).end(JSON.stringify({ error: 'Access denied for test-private-token' }));
+      }
+      if (req.url === '/test/tasks/download-error') return res.writeHead(200).end(JSON.stringify({
+        status: 'SUCCEEDED', output: [origin + '/unavailable.mp4']
+      }));
+      if (req.url === '/test/tasks/partial-download' && calls.filter(call => call.url === req.url).length === 1) {
+        return res.writeHead(429).end();
+      }
+      if (req.url === '/test/tasks/partial-download') return res.writeHead(200).end(JSON.stringify({
+        status: 'SUCCEEDED', output: [origin + '/partial.mp4']
+      }));
+      if (req.url === '/partial.mp4') {
+        res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': video.length });
+        if (calls.filter(call => call.url === req.url).length === 1) {
+          res.write(video.subarray(0, 5));
+          setTimeout(() => res.destroy(), 20);
+          return;
+        }
+        return res.end(video);
+      }
       if (req.url === '/test/tasks/task-a') return res.writeHead(200).end(JSON.stringify({
         status: 'SUCCEEDED', output: [origin + '/clip.mp4'], alternate: { video: video.toString('base64') }
       }));
@@ -182,6 +206,7 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.doesNotMatch(JSON.stringify(current.audio), /preset|mp3/);
 
   const session = {
+    id: 'test-session',
     append: (event, value) => presented.push({ event, value }),
     surface: { contentGeneration: 0 },
     eventAt: (seq) => seq === 1 ? { type: 'system/message' } : undefined
@@ -292,6 +317,41 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.equal(calls.length, beforeImage + 3);
   await assert.rejects(videoEdit.execute({ ...fromImage, images: [path.join(workspace, 'another-frame.png')] }, videoImageExec),
     { code: 'call_conflict' });
+
+  for (const [phase, message] of [['poll', /已受理任务 poll-error.*暂未确认/], ['download', /已完成任务 download-error.*获取成品失败/]]) {
+    userRequest();
+    const start = calls.length;
+    const prompt = phase + '-error';
+    await assert.rejects(videoTool.execute({ prompt }, exec(prompt)), error => {
+      assert.equal(error.phase, phase);
+      assert.equal(error.taskId, prompt);
+      assert.equal(error.submissionState, 'accepted');
+      assert.equal(error.status, 403);
+      assert.match(error.message, message);
+      assert.match(error.message, /HTTP 403.*勿重复提交/);
+      assert.doesNotMatch(error.message, /test-private-token|还可重试/);
+      return true;
+    });
+    await assert.rejects(videoTool.execute({ prompt }, exec(prompt + '-again')), /不能重复提交/);
+    assert.equal(calls.slice(start).filter(call => call.url === '/test/text_to_video').length, 1);
+  }
+
+  userRequest();
+  const beforeInterrupted = calls.length;
+  const recovery = videoTool.execute({ prompt: 'partial-download' }, exec('partial-download'));
+  const progress = origin + '/api/mo-anything/poll-retry/' + encodeURIComponent(JSON.stringify([session.id, 'partial-download']));
+  let retry;
+  for (let i = 0; i < 50 && !retry; i++) {
+    await new Promise(resolve => setTimeout(resolve, 30));
+    retry = await (await authenticatedFetch(progress)).json();
+  }
+  assert.deepEqual(retry, { attempt: 1, limit: 5 });
+  const recovered = await recovery;
+  assert.equal(await (await authenticatedFetch(progress)).json(), null);
+  assert.deepEqual(await readFile(recovered.path), video);
+  assert.deepEqual(calls.slice(beforeInterrupted).map(call => call.url),
+    ['/test/text_to_video', '/test/tasks/partial-download', '/test/tasks/partial-download', '/partial.mp4', '/partial.mp4']);
+  assert.ok(!(await readdir(path.dirname(recovered.path))).some(name => name.endsWith('.part')));
 
   userRequest();
   turn++;

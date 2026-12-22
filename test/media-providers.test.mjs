@@ -16,6 +16,7 @@ function mockedProvider(providerId, responses, args = {}) {
       const response = responses[calls.length];
       assert.ok(response, 'unexpected provider request');
       calls.push({ url, ...init, body: typeof init.body === 'string' ? JSON.parse(init.body) : init.body });
+      if (response instanceof Error) throw response;
       return response;
     },
     ...args
@@ -125,6 +126,120 @@ test('OpenAI Videos API 按秒提交 JSON，轮询同一任务，直链下载不
   } });
   await resumed.result;
   assert.deepEqual(methods, ['POST', 'GET', 'GET', 'GET', 'GET']);
+});
+
+test('video polling tolerates transient responses and resets its retry budget on valid progress', async () => {
+  const run = mockedProvider('runway', [
+    Response.json({ id: 'clip' }),
+    new Error('disconnected'), new Response('', { status: 503 }), new Response('{"status":'),
+    Response.json({ status: 'RUNNING' }),
+    ...Array.from({ length: 5 }, () => new Response(null, { status: 202 })),
+    Response.json({}), ...Array.from({ length: 5 }, () => Response.json({ status: 'starting' })),
+    Response.json({ status: ' succeeded ', output: ['https://assets.example/result.mp4'] }), video()
+  ]);
+  assert.equal((await run.result).extension, 'mp4');
+  assert.equal(run.calls.filter(call => call.method === 'POST').length, 1);
+  assert.equal(run.calls.length, 18);
+  assert.ok(run.calls.slice(1, -1).every(call => call.url.endsWith('/tasks/clip')));
+});
+
+test('OpenAI video jobs with only an ID at submission can still be queried', async () => {
+  const run = mockedProvider('openai-videos', [
+    Response.json({ id: 'created' }), Response.json({ status: 'running' }),
+    Response.json({ status: 'completed' }), video()
+  ], { baseUrl: 'https://gateway.test/v1', model: 'test-video' });
+  assert.equal((await run.result).extension, 'mp4');
+  assert.deepEqual(run.calls.map(call => new URL(call.url).pathname),
+    ['/v1/videos', '/v1/videos/created', '/v1/videos/created', '/v1/videos/created/content']);
+});
+
+test('audio retries only the POST query for the accepted task, including a temporarily empty list', async () => {
+  const data = value => Response.json({ code: 200, data: value });
+  const run = mockedProvider('ace-step-music', [
+    data({ task_id: 'track' }), new Response(null, { status: 429 }), data([]),
+    data([{ task_id: 'track', status: '0' }]), new Error('connection reset'),
+    data([{ task_id: 'track', status: '1', result: JSON.stringify([{ status: '1', file: '/track.mp3' }]) }]), audio()
+  ], { model: 'ace-step-turbo' });
+  assert.equal((await run.result).extension, 'mp3');
+  assert.deepEqual(run.calls.map(call => new URL(call.url).pathname),
+    ['/release_task', ...Array(5).fill('/query_result'), '/track.mp3']);
+  for (const call of run.calls.slice(1, -1)) {
+    assert.equal(call.method, 'POST');
+    assert.deepEqual(call.body, { task_id_list: ['track'] });
+  }
+});
+
+test('a completed job retries only the download, without sending credentials to the CDN', async () => {
+  const url = 'https://cdn.test/track.mp3';
+  const run = mockedProvider('kling-audio', [
+    Response.json({ code: 0, data: { task_id: 'sfx' } }),
+    Response.json({ code: 0, data: { task_status: 'succeed', task_result: { audios: [{ url_mp3: url }] } } }),
+    new Response(null, { status: 404 }), new Error('disconnected'), new Response(null, { status: 502 }), audio()
+  ], { streamOutput: true, options: { format: 'mp3' } });
+  assert.equal(await new Response((await run.result).stream).text(), 'audio bytes');
+  assert.equal(run.calls.length, 6);
+  for (const call of run.calls.slice(2)) {
+    assert.equal(call.url, url);
+    assert.equal(call.method, 'GET');
+    assert.deepEqual(call.headers, {});
+  }
+});
+
+test('stream and HTTP failures share one download retry budget and task IDs are sanitized', async () => {
+  const progress = [];
+  const broken = new ReadableStream({ start(controller) { controller.error(new Error('lost connection')); } });
+  const run = mockedProvider('runway', [
+    Response.json({ id: 'test-secret' }),
+    Response.json({ status: 'SUCCEEDED', output: ['https://assets.example/file.mp4'] }),
+    new Response(null, { status: 202 }), new Response(null, { status: 503 }),
+    new Response(null, { status: 504 }), new Response(broken), video()
+  ], { streamOutput: true, onJob: event => progress.push(event) });
+  const asset = await run.result;
+  await assert.rejects(new Response(asset.stream).arrayBuffer().catch(asset.retryDownload), { code: 'media_network' });
+  assert.equal(run.calls.length, 6);
+  assert.deepEqual(progress, [{ taskId: undefined, phase: 'poll' }, { taskId: undefined, phase: 'download' }]);
+});
+
+test('unconfirmed job states and transient polling errors are bounded and never count as task failure', async () => {
+  for (const transient of [() => Response.json({ status: 'UNRECOGNIZED' }), () => new Response(null, { status: 500 })]) {
+    const counts = [];
+    const run = mockedProvider('runway', [Response.json({ id: 'clip' }), ...Array.from({ length: 6 }, transient)], {
+      onJob: ({ attempt, limit }) => { if (attempt) counts.push(`(${attempt}/${limit})`); }
+    });
+    await assert.rejects(run.result, error => {
+      assert.notEqual(error.code, 'task_failed');
+      assert.doesNotMatch(error.message, /job failed/);
+      assert.match(error.message, /UNRECOGNIZED|HTTP 500/);
+      assert.match(error.message, /\(5\/5\)/);
+      return true;
+    });
+    assert.deepEqual(counts, ['(1/5)', '(2/5)', '(3/5)', '(4/5)', '(5/5)']);
+    assert.deepEqual(run.calls.map(call => call.method), ['POST', ...Array(6).fill('GET')]);
+  }
+});
+
+test('no retries on submission errors, explicit failure, cancellation or polling auth errors', async () => {
+  const submission = mockedProvider('runway', [new Response(null, { status: 503 })]);
+  await assert.rejects(submission.result, { status: 503 });
+  assert.equal(submission.calls.length, 1);
+  for (const [response, expected] of [
+    [Response.json({ status: 'FAILED', error: 'content rejected' }), { code: 'task_failed', message: /content rejected/ }],
+    [Response.json({ status: 'CANCELLED' }), { message: /CANCELLED/ }],
+    [new Response(null, { status: 403 }), { status: 403 }]
+  ]) {
+    const run = mockedProvider('runway', [Response.json({ id: 'clip' }), response]);
+    await assert.rejects(run.result, expected);
+    assert.deepEqual(run.calls.map(call => call.method), ['POST', 'GET']);
+  }
+});
+
+test('cancellation interrupts a Retry-After wait without querying again', { timeout: 1500 }, async () => {
+  const controller = new AbortController();
+  const run = mockedProvider('runway', [Response.json({ id: 'clip' }),
+    new Response(null, { status: 429, headers: { 'Retry-After': '60' } })], { signal: controller.signal });
+  setTimeout(() => controller.abort(), 30);
+  await assert.rejects(run.result, { name: 'AbortError' });
+  assert.equal(run.calls.length, 2);
 });
 
 test('local speech presets send speech requests and wrap CosyVoice PCM as WAV', async () => {
@@ -311,7 +426,8 @@ test('ComfyUI audio and video submit the saved workflow and download the request
     const filename = 'generated.' + extension;
     const run = mockedProvider('comfyui-' + kind, [
       Response.json({ prompt_id: 'local-job' }),
-      Response.json({}),
+      ...Array.from({ length: 5 }, () => Response.json({})),
+      Response.json({ 'local-job': { status: { status_str: 'running', completed: false }, outputs: {} } }),
       Response.json({ 'local-job': { status: { status_str: 'success' }, outputs: {
         1: { images: [{ filename: 'preview.png', type: 'temp' }] },
         2: { [kind]: [
@@ -324,7 +440,7 @@ test('ComfyUI audio and video submit the saved workflow and download the request
     assert.equal((await run.result).extension, extension);
     assert.deepEqual(run.calls[0].body.prompt[1].inputs, { text: 'A "quoted" prompt\n{{model}}', checkpoint: 'local-model' });
     assert.deepEqual(run.calls.map((call) => call.url), [
-      'http://127.0.0.1:8188/prompt', 'http://127.0.0.1:8188/history/local-job', 'http://127.0.0.1:8188/history/local-job',
+      'http://127.0.0.1:8188/prompt', ...Array(7).fill('http://127.0.0.1:8188/history/local-job'),
       'http://127.0.0.1:8188/view?filename=' + filename + '&subfolder=saved+items&type=output'
     ]);
   }
