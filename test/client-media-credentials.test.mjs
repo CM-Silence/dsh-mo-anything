@@ -98,6 +98,76 @@ const providerOf = (id, extra = {}) => ({
 const credentialFields = (tree) => list(tree, (node) => 'data-mo-image-credential' in node.props);
 const credentialInput = (field) => list(field, (node) => node.type === 'input')[0];
 
+test('音视频自动识别只改返回选项，保留自定义请求和模型覆盖', async () => {
+  for (const kind of ['audio', 'video']) {
+    const { render } = loadClient();
+    const request = { path: '/create', body: '{"caption":"{{prompt}}"}', transport: 'multipart', responseType: 'binary' };
+    const provider = providerOf('custom-' + kind, { presetId: '', baseUrl: 'https://gateway.test', request, models: ['a', 'b'],
+      modelOptions: { b: { output: { responseType: 'url', responsePath: 'file.link' } } } });
+    let saved;
+    const view = () => render({ kind, provider, onSave: value => { saved = value; } });
+    const select = () => list(view(), n => n.props['aria-label'] === 'media.returnFormat')[0];
+    assert.equal(list(select(), n => n.props.value === 'detect').length, 1);
+    assert.equal(list(select(), n => n.props.value === 'relay').length, 0);
+    select().props.onChange({ target: { value: 'detect' } });
+    assert.equal(select().props.value, 'detect');
+    assert.match(text(view()), /form.outputPreset.detectHint/);
+    assert.equal(saved, undefined);
+    await list(view(), n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+    assert.equal(saved.request.responseType, 'detect');
+    for (const key of ['path', 'body', 'transport']) assert.equal(saved.request[key], request[key]);
+    assert.equal(saved.modelOptions.b.output.responsePath, 'file.link');
+  }
+});
+
+test('媒体链接预设和按状态筛选的自定义字段可在同一返回设置中编辑，不修改协议或输入', () => {
+  for (const kind of ['audio', 'video']) {
+    const { render } = loadClient();
+    const request = { path: '/custom', body: '{"caption":"{{prompt}}"}', responseType: 'text-url' };
+    const provider = providerOf('custom-' + kind, { presetId: '', baseUrl: 'https://gateway.test', request,
+      models: ['a', 'b'], modelOptions: { a: { output: { responseType: 'filtered-json',
+        resultType: 'url', listPath: 'data.clips', responsePath: 'file_url', statusPath: 'state', successStatus: 'done' } } } });
+    let saved;
+    const view = () => render({ kind, provider, onSave: value => { saved = value; } });
+    const field = label => list(view(), node => node.props['aria-label'] === label)[0];
+    const select = field('media.returnFormat');
+    for (const value of ['text-url', 'text-base64', 'chat-link', 'filtered-json']) {
+      assert.equal(list(select, node => node.type === 'option' && node.props.value === value).length, 1);
+    }
+    assert.equal(field('media.response.listPath'), undefined);
+    select.props.onChange({ target: { value: 'chat-link' } });
+    field('form.modelOptions 1').props.onClick({ currentTarget: { focus() {} } });
+    assert.equal(field('media.response.listPath').props.value, 'data.clips');
+    assert.equal(field('media.task.statusPath').props.value, 'state');
+    assert.equal(field('media.task.successStatus').props.value, 'done');
+    assert.equal(field('media.response.itemType').props.value, 'url');
+    assert.equal(field('media.response.itemPath').props.value, 'file_url');
+    assert.equal(field('media.task.pollPath'), undefined);
+    field('media.response.itemPath').props.onChange({ target: { value: 'asset.url' } });
+    list(view(), node => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+    assert.deepEqual(JSON.parse(JSON.stringify(saved.request)), { ...request, responseType: 'chat-link' });
+    assert.equal(saved.modelOptions.a.output.responsePath, 'asset.url');
+    assert.equal(saved.modelOptions.a.output.statusPath, 'state');
+    assert.equal(saved.modelOptions.b, undefined);
+  }
+});
+
+test('PCM 字节序和采样率沿用已有返回设置控件，只对裸音频显示字节序', () => {
+  const { render } = loadClient();
+  const provider = providerOf('custom-audio', { presetId: '', baseUrl: 'https://gateway.test', models: ['a'],
+    request: { path: '/speak', body: '{}', responseType: 'pcm16', byteOrder: 'be', sampleRate: 16000 } });
+  let saved;
+  const view = () => render({ kind: 'audio', provider, onSave: value => { saved = value; } });
+  const field = label => list(view(), node => node.props['aria-label'] === label)[0];
+  assert.equal(field('media.response.byteOrder').props.value, 'be');
+  assert.equal(field('media.response.rate').props.value, 16000);
+  field('media.response.byteOrder').props.onChange({ target: { value: 'le' } });
+  list(view(), node => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  assert.equal(saved.request.byteOrder, 'le');
+  field('media.returnFormat').props.onChange({ target: { value: 'chat-audio' } });
+  assert.equal(field('media.response.byteOrder'), undefined);
+});
+
 test('option choices show the Chinese voice name while values stay untouched', () => {
   const { client } = loadClient();
   const spec = MEDIA_PRESETS['doubao-tts'].options.voice;
@@ -351,10 +421,12 @@ test('custom reference video binds inline URLs and saves a separate JSON templat
   const box = (name) => list(render(props), (node) => node.props['data-param-box'] === name)[0];
   const mode = () => list(box('video'), (node) => node.props['aria-label'] === 'media.videoReference.input')[0];
   assert.equal(mode().props.value, 'url');
-  assert.deepEqual(list(mode(), (node) => node.type === 'option').map(({ props }) => props.value), ['url', 'json']);
+  assert.deepEqual(list(mode(), (node) => node.type === 'option').map(({ props }) => props.value), ['url', 'data-url', 'base64', 'json']);
   assert.equal(list(box('image'), (node) => 'data-media-reference-binding' in node.props)[0].props.value, 'poster');
   assert.equal(list(box('video'), (node) => 'data-media-video-reference-binding' in node.props)[0].props.value, 'clips');
-  assert.ok(list(box('common'), (node) => node.props['data-param-role'] === 'video').length);
+  assert.deepEqual(list(box('video'), (node) => 'data-media-video-reference-binding' in node.props)
+    .map(node => node.props.value), ['clips', 'nested']);
+  assert.equal(list(box('common'), (node) => node.props['data-param-role'] === 'video').length, 0);
 
   mode().props.onChange({ target: { value: 'json' } });
   const editor = list(box('video'), (node) => node.props['aria-label'] === 'media.videoReference.json')[0];
@@ -366,4 +438,65 @@ test('custom reference video binds inline URLs and saves a separate JSON templat
   assert.equal(saved.modelOptions.mixed.videoInputJson, videoInputJson);
   assert.equal(saved.modelOptions.mixed.imageInput, 'url');
   assert.deepEqual(JSON.parse(saved.modelOptions.mixed.request.body), JSON.parse(request.body));
+});
+
+test('custom video frame and audio mappings live under special inputs and preserve the protocol and output', () => {
+  const { render } = loadClient();
+  const request = { path: '/video', body: '{"prompt":"{{prompt}}"}', responseType: 'task-json',
+    pollPath: '/tasks/{taskId}', statusPath: 'state', pendingStatus: '0,1', successStatus: '2' };
+  let saved;
+  const props = { kind: 'video', onSave: value => { saved = value; }, provider: providerOf('custom-video', {
+    presetId: '', baseUrl: 'https://example.test', models: ['mixed', 'other'], request
+  }) };
+  list(render(props), node => node.props['aria-label'] === 'form.modelOptions 1')[0].props.onClick({ currentTarget: { focus() {} } });
+  const group = () => list(render(props), node => node.props['data-mo-special-inputs'] === 'mixed')[0];
+  const field = label => list(group(), node => node.props['aria-label'] === label)[0];
+  assert.equal(field('media.frame.enabled').props.checked, false);
+  field('media.frame.enabled').props.onChange({ target: { checked: true } });
+  field('media.frame.layout').props.onChange({ target: { value: '3' } });
+  assert.equal(field('media.frame.first').props.value, 'start_image_url');
+  assert.equal(field('media.frame.last').props.value, 'end_image_url');
+  list(group(), node => node.props['data-mo-image-role'] === 'last_frame')[0].props.onChange({ target: { checked: true } });
+  field('media.referenceAudio.enabled').props.onChange({ target: { checked: true } });
+  list(render(props), node => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  const entry = saved.modelOptions.mixed;
+  assert.equal(entry.frameInput.last, 'end_image_url');
+  assert.equal(entry.imageRoles.last_frame, true);
+  assert.equal(entry.referenceFields.audio.name, 'audio_url');
+  assert.equal(saved.modelOptions.other, undefined);
+  for (const [key, value] of Object.entries(request)) assert.equal(saved.request[key], value, key);
+});
+
+test('changing a model input preset preserves other fields, transport, output and sibling models', () => {
+  for (const kind of ['video', 'audio']) {
+    const { render } = loadClient();
+    let saved;
+    const request = { path: '/create', body: '{"model":"{{model}}","prompt":"{{prompt}}","seed":7,"input":"keep"}',
+      responseType: 'task-json', pollPath: '/query/{taskId}', resultType: 'url', responsePath: 'out.url' };
+    const props = { kind, provider: providerOf('custom-' + kind, { presetId: '', baseUrl: 'https://example.test',
+      models: ['first', 'second'], request }), onSave(value) { saved = value; } };
+    const find = match => list(render(props), match)[0];
+    const route = find(n => n.props.name === 'route-generate');
+    const routeList = find(n => n.type === 'datalist' && n.props.id === route.props.list);
+    assert.ok(list(routeList, n => n.props.value === (kind === 'video' ? '/v1/videos' : '/v1/audio/speech')).length);
+    assert.equal(route.props.value, '/create');
+    find(n => n.props['aria-label'] === 'form.transport').props.onChange({ target: { value: 'multipart' } });
+    find(n => n.props['aria-label'] === 'form.modelOptions 1').props.onClick({ currentTarget: { focus() {} } });
+    const preset = find(n => n.props['data-mo-input-preset'] === kind);
+    assert.equal(preset.props.value, 'model + prompt');
+    assert.ok(!preset.props.disabled);
+    assert.ok(list(preset, n => n.props.value === 'model + input.prompt')[0].props.disabled);
+    const next = kind === 'video' ? 'model + content[].text' : 'model + text';
+    preset.props.onChange({ target: { value: next } });
+    assert.equal(find(n => n.props['data-mo-input-preset'] === kind).props.value, next);
+    find(n => n.type === 'form').props.onSubmit({ preventDefault() {} });
+    const entry = saved.modelOptions.first;
+    assert.deepEqual(JSON.parse(entry.request.body), { model: '{{model}}', seed: 7, input: 'keep',
+      ...(kind === 'video' ? { content: [{ type: 'text', text: '{{prompt}}' }] } : { text: '{{prompt}}' }) });
+    assert.deepEqual(JSON.parse(JSON.stringify(saved.request)), { ...request, transport: 'multipart' });
+    assert.equal(entry.request.path, request.path);
+    assert.equal(entry.request.responseType, undefined);
+    assert.equal(entry.output, undefined);
+    assert.equal(saved.modelOptions.second, undefined);
+  }
 });

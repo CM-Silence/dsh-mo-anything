@@ -251,7 +251,7 @@ function preorder(node, out = []) {
 }
 
 test('文生图和图生图的跟随协议选项显示对应返回格式', () => {
-  for (const [adapter, label] of [['openai-images', 'OpenAI Images'], ['comfyui', 'ComfyUI']]) {
+  for (const [adapter, label] of [['openai-images', 'OpenAI Images · data[0] / task_id / Location'], ['comfyui', 'ComfyUI · prompt_id → /history → /view']]) {
     const client = loadClient();
     client.setCatalog();
     const form = renderForm(client, { id: 'p1', name: 'Gateway', baseUrl: 'https://example.test', presetId: '', adapter, models: ['m'] });
@@ -2002,6 +2002,30 @@ test('自定义协议填了模型列表地址才给出拉取按钮', () => {
   assert.equal(fetchButton(empty), undefined, '没填模型列表地址不该给出拉取按钮');
 });
 
+test('自动识别是独立的返回格式，保留 API 协议按钮和另一操作的继承设置', async () => {
+  const client = loadClient({ preserveFormState: true });
+  client.setCatalog();
+  let saved;
+  const provider = { id: 'p1', name: 'Gateway', baseUrl: 'https://relay.example/v1', presetId: '',
+    models: ['m'], adapter: 'openai-images' };
+  const view = () => client.render(client.h(client.form(), { provider, onSave: next => { saved = next; }, onClose() {} }));
+  const selects = () => collect(view(), item => item.props['data-mo-image-output-preset'] !== undefined);
+  const panel = () => collect(view(), node => node.props['data-mo-image-output-presets'] === 'provider')[0];
+  assert.equal(collect(view(), node => node.props['data-mo-image-detect-protocol'] !== undefined).length, 1);
+  assert.equal(collect(panel(), node => node.type === 'button').length, 0);
+  assert.deepEqual(selects().map(node => node.props.value), ['inherit', 'inherit']);
+  const option = collect(selects()[0], node => node.type === 'option' && node.props.value === 'detect')[0];
+  assert.equal(text(option).join(''), '自动识别');
+  selects()[0].props.onChange({ target: { value: 'detect' } });
+  assert.match(text(panel()).join(''), /无需额外生成/);
+  assert.deepEqual(selects().map(node => node.props.value), ['detect', 'inherit']);
+  assert.equal(saved, undefined);
+  await collect(view(), node => node.type === 'button' && text(node).join('') === '保存')[0].props.onClick();
+  assert.equal(saved.operations.generate.output, 'detect');
+  assert.equal(saved.operations.edit?.output, undefined);
+  assert.equal(saved.adapter, provider.adapter);
+});
+
 test('自定义操作预览使用实际端点，返回预设可直接写入草稿', async () => {
   const client = loadClient({ customMode: true, preserveFormState: true });
   client.setCatalog();
@@ -2061,7 +2085,7 @@ test('自定义协议的返回格式默认只显示文生图和图生图下拉',
   for (const select of selects) {
     const options = collect(select, (item) => item.type === 'option');
     for (const { id } of adapterManifest()) assert.ok(options.some(item => item.props.value === id), id);
-    assert.equal(text(options.find(item => item.props.value === 'comfyui')).join(''), 'ComfyUI');
+    assert.equal(text(options.find(item => item.props.value === 'comfyui')).join(''), 'ComfyUI · prompt_id → /history → /view');
   }
   const selectRow = ancestorsOf(panel, selects[0])
     .find((item) => item.props && item.props.style && item.props.style.gridTemplateColumns);
@@ -2656,6 +2680,42 @@ test('自定义提供商的模型选项两块都在，输出设置里直接是�
     '模型级返回格式的标记还在');
 });
 
+test('蒙版和 InfCanvas 同属特殊输入，切换自定义上传编码时保留现有输出设置', async () => {
+  const client = loadClient({ preserveFormState: true });
+  client.setCatalog();
+  const provider = {
+    id: 'p1', name: 'Gateway', baseUrl: 'https://g.example', adapter: 'custom',
+    customEndpoints: { generate: '/render', edit: '/edit', models: '' },
+    operations: { version: 1, generate: { path: '/render', output: 'binary' },
+      edit: { path: '/edit', transport: 'multipart', output: 'relay-images' } },
+    models: ['m', 'other'], names: {}, modelOptions: { m: { fields: { image: { path: 'input.image', as: 'dataUrl' } } } }
+  };
+  let saved;
+  const render = () => client.render(client.h(client.form(), {
+    provider, isNew: false, onSave(next) { saved = next; }, onClose() {}, t
+  }));
+  expandModelOptions(client, provider, render);
+  const group = () => collect(render(), item => item.props['data-mo-special-inputs'] === 'm')[0];
+  const mask = () => collect(group(), item => item.props['data-mo-mask-input'] === 'm')[0];
+  assert.equal(mask().props.checked, false);
+  assert.ok(!mask().props.disabled);
+  assert.equal(collect(group(), item => item.props['data-mo-canvas-settings'] !== undefined).length, 1);
+  mask().props.onChange({ target: { checked: true } });
+  const field = key => collect(group(), item => item.props['aria-label'] === 'form.mask.' + key)[0];
+  assert.equal(field('as'), undefined);
+  collect(render(), item => item.props['data-mo-transport'] === 'edit')[0].props.onChange({ target: { value: 'json' } });
+  field('as').props.onChange({ target: { value: 'base64' } });
+  field('format').props.onChange({ target: { value: 'white' } });
+  field('name').props.onChange({ target: { value: 'input.mask' } });
+  await collect(render(), item => item.type === 'button' && text(item).join('').includes('form.save')).pop().props.onClick();
+  assert.equal(saved.operations.edit.transport, 'json');
+  assert.equal(saved.operations.generate.output, 'binary');
+  assert.equal(saved.operations.edit.output, 'relay-images');
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.modelOptions.m.mask)),
+    { enabled: true, as: 'base64', format: 'white', name: 'input.mask' });
+  assert.equal(saved.modelOptions.other, undefined);
+});
+
 test('自定义模型 API 保留模型选项里的返回格式，两个下拉排在同一行', () => {
   const client = loadClient({ preserveFormState: true });
   client.setCatalog();
@@ -2773,7 +2833,7 @@ function modelRowPlacement(row) {
 }
 
 test('模型行展开：面板整行铺开，第 1 列只留给拖动把手，列模板归宿主', () => {
-  // 两种来源各测一遍，输入、输出和画布能力面板都必须横跨整行。
+  // 两种来源各测一遍，输入、输出横跨整行，画布能力归入特殊输入。
   // 输出设置里的内容随来源走（两边都是两个预设下拉）。
   const cases = [
     {
@@ -2782,7 +2842,7 @@ test('模型行展开：面板整行铺开，第 1 列只留给拖动把手，�
         id: 'p1', name: 'Relay', baseUrl: 'https://g.example/v1', adapter: 'openai-images',
         models: ['doubao-seedream-4-0-250828'], names: { 'doubao-seedream-4-0-250828': 'Doubao Seedream' }
       },
-      panels: ['outputSettings', 'inputSettings', 'canvasSettings'],
+      panels: ['outputSettings', 'inputSettings'],
       output: 'data-mo-image-output-presets'
     },
     {
@@ -2792,7 +2852,7 @@ test('模型行展开：面板整行铺开，第 1 列只留给拖动把手，�
         customEndpoints: { generate: 'https://g.example/v1/render', edit: '', models: '' },
         models: ['m'], names: {}
       },
-      panels: ['outputSettings', 'inputSettings', 'canvasSettings'],
+      panels: ['outputSettings', 'inputSettings'],
       output: 'data-mo-image-output-presets'
     }
   ];
@@ -2838,6 +2898,11 @@ test('模型行展开：面板整行铺开，第 1 列只留给拖动把手，�
     const panels = modelRowChildren(expanded).filter((child) => !modelRowControlRole(child));
     assert.deepEqual(panels.map(modelRowPanelKind).sort(), item.panels.slice().sort(),
       item.label + '：展开后正好是这些面板');
+    const inputPanel = panels.find(panel => modelRowPanelKind(panel) === 'inputSettings');
+    const special = collect(inputPanel, node => node.props?.['data-mo-special-inputs'] !== undefined);
+    assert.equal(special.length, 1);
+    assert.equal(collect(special[0], node => node.props?.['data-mo-canvas-settings'] !== undefined).length, 1);
+    assert.equal(collect(special[0], node => node.props?.['data-param-box'] === 'common').length, 0);
     for (const panel of panels) {
       const style = panel.props.style || {};
       assert.equal(style.gridColumn, '1 / -1',
