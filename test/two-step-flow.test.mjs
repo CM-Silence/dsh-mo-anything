@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SETTINGS_REFRESH_TURNS } from '../lib/settings-memory.js';
+import { createMediaConfigStore } from '../lib/media-config.js';
 
 const PNG_1PX = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=';
 
@@ -94,6 +95,89 @@ async function harness(t, cfg = config()) {
     edit: tool('mo_image_edit')
   };
 }
+
+test('mask capability is model-specific, Auto chooses a compatible model, and edits forward a separate PNG', async t => {
+  const cfg = config();
+  const [other, model] = cfg.providers[0].models;
+  cfg.providers[0].modelOptions = { [model]: { mask: { enabled: true, name: 'edit_mask' } } };
+  cfg.active.model = 'auto';
+  const { settings, exec, home, calls, edit, generate, userRequest } = await harness(t, cfg);
+  exec.agent.session.header.cwd = home;
+  const original = path.join(home, 'source.png');
+  const mask = path.join(home, 'mask.png');
+  for (const file of [original, mask]) writeFileSync(file, Buffer.from(PNG_1PX, 'base64'));
+  const job = { prompt: 'change the marked area', images: [original], mask };
+  const catalog = await settings.execute({}, exec);
+  assert.deepEqual(catalog.maskModelIndexes, [1]);
+  assert.equal((await settings.execute({ model }, exec)).maskFormat, 'alpha');
+  assert.equal((await settings.execute({ model: other }, exec)).maskFormat, undefined);
+  userRequest();
+  await assert.rejects(generate.execute(job, exec), /mo_image_edit/);
+  await assert.rejects(edit.execute({ ...job, model: other }, exec), /蒙版/);
+  await assert.rejects(edit.execute({ ...job, images: [original, original] }, exec), /一张原图/);
+  const wrong = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAC0lEQVR4nGNggAIAAAkAAftSuKkAAAAASUVORK5CYII=', 'base64');
+  writeFileSync(mask, wrong);
+  await assert.rejects(edit.execute(job, exec), { code: 'badMask' });
+  assert.equal(calls.length, 0);
+  userRequest();
+  writeFileSync(mask, Buffer.from(PNG_1PX, 'base64'));
+  await edit.execute(job, exec);
+  assert.equal(calls.length, 1);
+  const body = calls[0].init.body;
+  assert.equal(body.get('model'), model);
+  assert.equal(body.get('edit_mask').type, 'image/png');
+  assert.equal(body.has('mask'), false);
+  assert.equal(Buffer.from(await body.get('edit_mask').arrayBuffer()).toString('base64'), PNG_1PX);
+});
+
+test('video Auto exposes opt-in frame, audio and video roles and saves the model-specific relay result', async t => {
+  const { home, exec, tool, calls, userRequest } = await harness(t);
+  exec.agent.session.header.cwd = home;
+  const settings = tool('mo_media_settings');
+  const video = tool('mo_video_edit');
+  const model = 'frame-model';
+  const provider = { id: 'custom', name: 'relay', protocol: 'custom-video', baseUrl: 'https://relay.test',
+    models: ['plain', model], request: { path: '/video', body: '{"text":"{{prompt}}"}', responseType: 'binary' },
+    modelOptions: { [model]: {
+      output: { responseType: 'detect' }, referenceFields: { audio: { name: 'sound' }, video: { name: 'clip' } },
+      frameInput: { format: 'base64', first: 'input.start', last: 'input.end' }, imageRoles: { last_frame: true },
+      videoInput: 'url', exposedParams: ['input', 'clip', 'sound']
+    } } };
+  const store = createMediaConfigStore({ directory: path.join(home, 'mo-anything'), credentials: () => undefined, log() {} });
+  await store.save('video', { providers: [provider], active: { providerId: 'custom', model: 'auto' } });
+  const catalog = (await settings.execute({ kind: 'video' }, exec)).video;
+  for (const key of ['referenceModelIndexes', 'referenceVideoModelIndexes', 'referenceAudioModelIndexes']) {
+    assert.deepEqual(catalog[key], [1]);
+  }
+  const detail = (await settings.execute({ kind: 'video', model }, exec)).video;
+  assert.deepEqual(detail.imageModes, { first_frame: 1, first_last_frames: 2, last_frame: 1 });
+  assert.equal(detail.audioReference.maxCount, 1);
+  assert.equal(detail.videoReference.maxCount, 1);
+  assert.equal(detail.options, undefined);
+  const file = path.join(home, 'frame.png');
+  writeFileSync(file, Buffer.from(PNG_1PX, 'base64'));
+  const audio = 'https://cdn.test/test.wav';
+  const clip = 'https://cdn.test/test.mp4';
+  userRequest();
+  const job = { model, prompt: 'motion', images: [file, file], image_mode: 'first_last_frames', audios: [audio], videos: [clip] };
+  await assert.rejects(video.execute({ ...job, audios: [audio, audio] }, exec), /参考音频/);
+  assert.equal(calls.length, 0);
+  userRequest();
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (init.method === 'POST') return Response.json({ data: { resultJson: JSON.stringify({ resultUrls: ['/output.mp4'] }) } });
+    return new Response('result', { headers: { 'content-type': 'video/mp4' } });
+  };
+  const result = await video.execute(job, exec);
+  assert.ok(result.path.endsWith('.mp4'));
+  assert.deepEqual(calls.map(call => call.url), ['https://relay.test/video', 'https://relay.test/output.mp4']);
+  const saved = (await store.get()).video.providers[0];
+  assert.equal(saved.request.responseType, 'binary');
+  assert.deepEqual(saved.modelOptions[model].output, { responseType: 'url', responsePath: 'data.resultJson.resultUrls.0' });
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    text: 'motion', input: { start: PNG_1PX, end: PNG_1PX }, sound: audio, clip
+  });
+});
 
 test('the settings tool returns a minimal json with the model and a one-line hint', async (t) => {
   const { settings, exec } = await harness(t);

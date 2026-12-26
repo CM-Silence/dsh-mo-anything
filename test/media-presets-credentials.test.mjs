@@ -130,6 +130,22 @@ class FakeSocket {
   close() { this.closed = true; }
 }
 
+test('WebSocket output detection reuses the normal generation frame and returns the audio', async () => {
+  let calls = 0;
+  const result = await generateMedia({
+    providerId: 'iflytek-tts', model: 'online-tts', apiKey: 'api-key',
+    prompt: '你好', output: { responseType: 'detect' },
+    credentials: { appId: 'app-123', apiSecret: 'api-secret' },
+    webSocket: class extends FakeSocket {
+      send(data) { calls++; super.send(data); }
+    }
+  });
+  assert.deepEqual(result.detectedOutput, { responseType: 'iflytek-tts' });
+  assert.deepEqual(result.bytes, bytes('iflytek'));
+  assert.equal(calls, 1);
+  assert.equal(FakeSocket.instance.closed, true);
+});
+
 test('iFlytek streams base64 frames over a signed websocket', async () => {
   const result = await generateMedia({
     providerId: 'iflytek-tts', model: 'online-tts', prompt: '你好', apiKey: 'api-key',

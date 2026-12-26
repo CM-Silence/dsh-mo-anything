@@ -83,6 +83,20 @@ test('the DSH media tools save images, audio, and video in their own directories
       if (req.url === '/test/custom-clips?encoding=base64') {
         return res.writeHead(200).end(JSON.stringify({ data: { video: video.toString('base64') } }));
       }
+      if (req.url === '/test/detect-clips') {
+        return res.writeHead(200).end(JSON.stringify({ fileset: [{ final: { clip: video.toString('base64') } }] }));
+      }
+      if (req.url === '/test/detect-chat') {
+        const content = '[video](' + origin + '/clip.mp4)';
+        return res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(
+          'data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\ndata: [DONE]\n\n');
+      }
+      if (req.url === '/test/detect-audio-list') {
+        const clips = [{ status: 'streaming', audio_url: origin + '/preview.mp3' },
+          { status: 'complete', audio_url: origin + '/test/custom-sound' }];
+        if (body.text === 'second') clips.reverse();
+        return res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ data: { clips } }));
+      }
       if (req.url === '/test/prompt') return res.writeHead(200).end(JSON.stringify({ prompt_id: 'local-clip' }));
       if (req.url === '/test/history/local-clip') return res.writeHead(200).end(JSON.stringify({
         'local-clip': { outputs: { 2: { video: [{ filename: 'clip.mp4', type: 'output' }] } } }
@@ -464,6 +478,66 @@ test('the DSH media tools save images, audio, and video in their own directories
   assert.deepEqual(await readFile(generated.path), video);
   assert.equal(calls.at(-1).url, '/test/');
   assert.deepEqual(calls.at(-1).body, { caption: 'A custom clip.', model: 'custom-clip' });
+
+  // These runs use the real tool, HTTP transport and on-disk settings store.
+  const configFor = async kind => (await (await authenticatedFetch(config)).json()).config[kind].providers[0];
+  const learnClip = { ...custom, request: { ...custom.request, path: '/detect-clips', responseType: 'detect' } };
+  const detectStart = calls.length;
+  assert.equal((await put('video', learnClip)).status, 200);
+  assert.equal((await configFor('video')).request.responseType, 'detect');
+  assert.equal(calls.length, detectStart);
+  for (const prompt of ['First custom clip.', 'Second custom clip.']) {
+    const result = await videoTool.execute({ prompt });
+    assert.deepEqual(await readFile(result.path), video);
+    const provider = await configFor('video');
+    assert.equal(provider.request.responseType, 'base64');
+    assert.equal(provider.request.responsePath, 'fileset.0.final.clip');
+    assert.equal(provider.request.path, learnClip.request.path);
+    assert.equal(provider.request.body, learnClip.request.body);
+    assert.ok(!JSON.stringify(provider).includes(video.toString('base64')));
+  }
+  assert.deepEqual(calls.slice(detectStart).map(item => item.body.caption), ['First custom clip.', 'Second custom clip.']);
+  assert.equal((await put('video', { ...learnClip, request: { ...learnClip.request, path: '/detect-chat' } })).status, 200);
+  const chatStart = calls.length;
+  for (const prompt of ['first', 'second']) {
+    const result = await videoTool.execute({ prompt });
+    assert.deepEqual(await readFile(result.path), video);
+    const saved = (await configFor('video')).request;
+    assert.equal(saved.responseType, 'chat-link');
+    assert.equal(saved.path, '/detect-chat');
+    assert.equal(saved.body, learnClip.request.body);
+  }
+  assert.deepEqual(calls.slice(chatStart).map(item => item.url), ['/test/detect-chat', '/clip.mp4', '/test/detect-chat', '/clip.mp4']);
+  const listRequest = { path: '/detect-audio-list', body: '{"text":"{{prompt}}"}', responseType: 'binary' };
+  assert.equal((await put('audio', { id: 'list-audio', name: 'Tracks', protocol: 'custom-audio', presetId: '',
+    baseUrl, models: ['a', 'b'], request: listRequest, modelOptions: { a: { output: { responseType: 'detect' } } } })).status, 200);
+  const listStart = calls.length;
+  for (const prompt of ['first', 'second']) {
+    const result = await audioTool.execute({ prompt });
+    assert.deepEqual(await readFile(result.path), audio);
+    const provider = await configFor('audio');
+    assert.deepEqual(provider.request, listRequest);
+    assert.equal(provider.modelOptions.b, undefined);
+    assert.deepEqual(provider.modelOptions.a.output, { responseType: 'filtered-json', resultType: 'url',
+      listPath: 'data.clips', statusPath: 'status', successStatus: 'complete,completed,success,succeeded,done',
+      responsePath: 'audio_url' });
+  }
+  assert.deepEqual(calls.slice(listStart).map(item => item.url), [
+    '/test/detect-audio-list', '/test/custom-sound', '/test/detect-audio-list', '/test/custom-sound']);
+  const learnSpeech = { ...speech, apiKey: 'test-auto-secret', output: { responseType: 'url', responsePath: 'file.url' },
+    modelOptions: { 'local-tts': { ...speech.modelOptions['local-tts'], output: { responseType: 'detect' } } } };
+  assert.equal((await put('audio', learnSpeech)).status, 200);
+  const refs = [...secrets.keys()];
+  const audioStart = calls.length;
+  const learned = await audioTool.execute({ prompt: 'Test a detected voice.' });
+  assert.deepEqual(await readFile(learned.path), audio);
+  assert.equal(calls.length, audioStart + 1);
+  const stored = await configFor('audio');
+  assert.deepEqual(stored.output, learnSpeech.output);
+  assert.deepEqual(stored.modelOptions['local-tts'].output, { responseType: 'binary' });
+  assert.deepEqual([...secrets.keys()], refs);
+  assert.doesNotMatch(await readFile(path.join(home, 'mo-anything', 'config.json'), 'utf8'), /test-auto-secret/);
+  assert.equal((await put('audio', { ...speech, apiKey: '' })).status, 200);
 
   const referenceUrl = 'https://assets.example.com/reference.mp4?token=reference';
   const nativeReference = { ...clip, presetId: 'runway-seedance', models: ['seedance2_5'], modelOptions: {} };
