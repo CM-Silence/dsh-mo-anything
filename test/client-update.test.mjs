@@ -20,7 +20,10 @@ function createHarness(options = {}) {
     useState(initial) {
       const index = hookIndex++;
       if (!(index in hooks)) hooks[index] = typeof initial === 'function' ? initial() : initial;
-      return [hooks[index], () => {}];
+      const state = hooks;
+      return [state[index], (value) => {
+        state[index] = typeof value === 'function' ? value(state[index]) : value;
+      }];
     },
     useEffect(fn) { effects.push(fn); hookIndex += 1; },
     useLayoutEffect(fn) { effects.push(fn); hookIndex += 1; },
@@ -62,6 +65,7 @@ function createHarness(options = {}) {
     fetch: async (url, init) => {
       urls.push(String(url));
       if (String(url).includes('/api/mo-image/update')) {
+        if (options.onUpdate) return options.onUpdate(init);
         if (init && init.method === 'POST') return jsonResponse(options.postResult || { ok: true });
         return jsonResponse(updateStatus);
       }
@@ -116,7 +120,11 @@ function createHarness(options = {}) {
     return { type: node.type, props: node.props || {}, children: (node.children || []).map(render) };
   }
 
-  return { api, React, urls, registrations, render, effects };
+  function renderHeader() {
+    hookIndex = 0;
+    return api.__test.ModelSettingsHeader({ t: (key) => key });
+  }
+  return { api, React, urls, registrations, render, effects, renderHeader };
 }
 
 function textOf(node, out = []) {
@@ -236,6 +244,54 @@ test('a rejected apply surfaces the host error code', async () => {
   assert.equal(await rejected.api.__test.postUpdateAction({ action: 'apply' }), 'update.localDev');
   const accepted = createHarness({ postResult: { ok: true } });
   assert.equal(await accepted.api.__test.postUpdateAction({ action: 'apply' }), '');
+});
+
+test('transport failures and invalid replies do not count as an accepted update', async () => {
+  for (const onUpdate of [
+    () => new Response('unavailable', { status: 503 }),
+    () => new Response('invalid json'),
+    () => { throw new Error('offline'); }
+  ]) {
+    const { api } = createHarness({ onUpdate });
+    assert.equal(await api.__test.postUpdateAction({ action: 'apply' }), 'update.failed');
+  }
+});
+
+test('cancel does nothing, a failed submission permits retry, and confirmation starts result polling', async () => {
+  const actions = [];
+  let state = 'available';
+  const { api, renderHeader, effects } = createHarness({
+    onUpdate(init) {
+      if (init.method !== 'POST') return jsonResponse({
+        ok: true, state, checkedAt: '2026-01-01', current: '0.5.0', latest: '0.6.0', installable: true
+      });
+      actions.push(JSON.parse(init.body));
+      if (actions.length === 1) return new Response(null, { status: 503 });
+      state = 'done';
+      return jsonResponse({ ok: true });
+    }
+  });
+  renderHeader();
+  const stop = effects[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  const open = () => {
+    renderHeader().children[0].props.onOpen();
+    return renderHeader().children[1].props;
+  };
+  open().onClose();
+  assert.equal(actions.length, 0);
+  await open().onApply();
+  assert.equal(api.__test.toastQueue.current().text, 'update.failed');
+  assert.equal(renderHeader().children[0].props.status.state, 'available');
+  await open().onApply();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(actions, [
+    { action: 'apply', expectedLatest: '0.6.0' },
+    { action: 'apply', expectedLatest: '0.6.0' },
+    { action: 'ack' }
+  ]);
+  assert.equal(api.__test.toastQueue.current().text, 'update.doneRestart');
+  stop();
 });
 
 test('the header shows a disabled badge while the update runs', () => {

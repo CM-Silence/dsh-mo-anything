@@ -27,6 +27,7 @@ function makeService(overrides = {}) {
       installs.push({ spec, options });
       const planned = overrides.installBehaviors && overrides.installBehaviors.shift();
       if (planned instanceof Error) throw planned;
+      if (planned && typeof planned === 'object') return planned;
       if (planned === 'failed-result') return { changed: true, application: 'failed' };
       if (overrides.failNext) {
         const error = overrides.failNext;
@@ -80,6 +81,52 @@ test('refresh failure stays idle and logs', async () => {
   assert.ok(logs.some((line) => line.includes('update check failed')));
 });
 
+test('slow release notes do not delay the update button or the mirror install', async () => {
+  let finishNotes;
+  const notes = new Promise((resolve) => { finishNotes = resolve; });
+  const { service, installs } = makeService({
+    request: async (url) => url.endsWith('/latest') ? Response.json({ version: '0.4.0' }) : notes
+  });
+  const refresh = service.refresh();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(service.status().state, 'available');
+  assert.equal(service.status().notesPending, true);
+  assert.deepEqual(await service.apply('0.4.0'), { ok: true });
+  await service.settled();
+  assert.equal(installs[0].options.registry, 'https://registry.npmmirror.com');
+  finishNotes(new Response('## v0.4.0-latest\n\n- 已更新'));
+  await refresh;
+  assert.equal(service.status().state, 'done');
+  assert.equal(service.status().notesPending, false);
+  assert.equal(service.status().notes, '- 已更新');
+});
+
+test('confirmation rechecks latest and requires confirmation if the mirror has changed', async () => {
+  const releases = ['0.4.0', '0.4.1', null, '0.4.1'];
+  const { service, updates } = makeService({
+    bundles: [{ name: 'dsh-mo-anything', source: 'dsh-mo-anything@0.3.1', updatable: true }],
+    request: async (url) => {
+      if (!url.endsWith('/latest')) return new Response('');
+      assert.equal(url, 'https://registry.npmmirror.com/dsh-mo-anything/latest');
+      const version = releases.shift();
+      return version ? Response.json({ version }) : new Response(null, { status: 503 });
+    }
+  });
+  await service.refresh();
+  assert.deepEqual(await service.apply('0.4.0'), { ok: false, code: 'update.changed' });
+  assert.equal(service.status().latest, '0.4.1');
+  assert.deepEqual(await service.apply('0.4.1'), { ok: false, code: 'update.failed' });
+  assert.equal(updates.length, 0);
+  assert.deepEqual(await service.apply('0.4.1'), { ok: true });
+  await service.settled();
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].version, '0.4.1');
+  assert.equal(updates[0].options.registry, UPDATE_REGISTRY);
+  await service.ack();
+  await service.refresh();
+  assert.equal(service.status().state, 'idle', 'a pending restart must not offer the same package again');
+});
+
 test('apply installs the npm version spec and writes a marker', async () => {
   const { service, markerFile, installs } = makeService();
   await service.refresh();
@@ -117,6 +164,21 @@ test('apply falls back to removeBundle on already-installed', async () => {
   assert.equal(installs.length, 2);
   assert.equal(installs[0].spec, installs[1].spec);
   assert.ok(installs.every(({ options }) => options.registry === UPDATE_REGISTRY));
+});
+
+test('DSH can report already-installed as a result when switching a Git install to npm', async () => {
+  const { service, installs, removed } = makeService({
+    installBehaviors: [{ changed: false, application: 'failed', error: { code: 'already-installed' } }]
+  });
+  await service.refresh();
+  await service.apply();
+  await service.settled();
+  assert.deepEqual(removed, ['dsh-mo-anything']);
+  assert.equal(installs.length, 2);
+  assert.equal(installs[1].spec, 'dsh-mo-anything@0.4.0');
+  assert.equal(installs[1].options.saveExact, true);
+  assert.equal(installs[1].options.registry, UPDATE_REGISTRY);
+  assert.equal(service.status().state, 'done');
 });
 
 test('hydrate reports done once and clears the marker', async () => {

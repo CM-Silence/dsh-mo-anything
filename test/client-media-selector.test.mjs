@@ -45,7 +45,7 @@ const presets = {
 };
 
 function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = video, codexSelector = false,
-  catalogs = presets, islandForm, failFirstConfig, onConfigWrite, onModels, onConfigure } = {}) {
+  catalogs = presets, islandForm, failFirstConfig, onConfigWrite, onModels, onConfigure, services, close } = {}) {
   let definition;
   let current;
   const frames = new Map();
@@ -152,6 +152,7 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
     : name === 'react-dom' ? { createPortal(node) { portals.push(node); return node; } }
     : name === '@deepseek-ai/dsh-client-ui-primitives' ? { IconChevronDownOutlineRegular: 'NativeChevronDown' } : {});
   client.apply({
+    get: name => services?.[name],
     effect() {},
     slots: {
       inject(_name, register) { register(); },
@@ -176,7 +177,7 @@ function loadClient({ imageConfig = image, audioConfig = audio, videoConfig = vi
   function render(id, slotType) {
     const registration = registrations.find(({ slot }) => slot.id === id && slot.name === slotType);
     mounted.clear();
-    const tree = expand(React.createElement(registration.component, registration.slot.inject()), id);
+    const tree = expand(React.createElement(registration.component, { ...registration.slot.inject(), close }), id);
     // A closed editor unmounts. Reopening it must start from the saved provider.
     for (const [key, frame] of frames) {
       if (!key.startsWith(id + '/') || mounted.has(key)) continue;
@@ -705,6 +706,136 @@ test('all three editors occupy separate Settings rows with their original labels
     const icon = registrations.find((entry) => entry.slot.name === 'settings.section.icon' && entry.slot.id === slot.id);
     assert.equal(icon.component({ size: 20 }).props.width, 20);
   }
+});
+
+function setupChatHarness(kind, { send, input, failCreate, listPresets } = {}) {
+  const events = [];
+  const conversation = { send: send || (prompt => events.push(prompt)), input };
+  const services = {
+    'remote.agentPresets': listPresets && { list: listPresets },
+    sessions: {
+      list: { getSnapshot: () => ({ byId: { old: { id: 'old', retainedBy: { mainView: 1 } } } }) },
+      async create(opts) {
+        events.push(['create', { ...opts }]);
+        if (failCreate) throw new Error('offline');
+        return 'new';
+      },
+      async using(id, options, callback) {
+        events.push(['using', id]);
+        return callback({ binding: { sessionId: id, ctx: { get: name => name === 'conversation' && conversation } } });
+      }
+    },
+    workspaces: { list: { getSnapshot: () => ({ items: [{ workspaceId: 'current', sessionIds: ['old'] }] }) } },
+    uiWorkspace: { openSession: id => events.push(['open', id]) }
+  };
+  const harness = loadClient({ services, close: () => events.push('close') });
+  const view = () => harness.settings(kind);
+  const dialog = () => list(view(), node => node.type === 'dialog')[0];
+  const field = () => list(dialog(), node => node.type === 'input')[0];
+  const fill = value => field().props.onChange({ target: { value } });
+  const confirm = () => button(dialog(), '确认');
+  return { ...harness, view, dialog, field, fill, confirm, events };
+}
+
+for (const [kind, title] of [['image', '生图模型'], ['audio', '音频模型'], ['video', '视频模型']]) {
+  test(kind + ' setup assistant opens a fresh conversation and invokes the skill once', async () => {
+    const { view, dialog, field, fill, confirm, events, writes } = setupChatHarness(kind);
+    view();
+    await tick();
+    const header = list(view(), node => 'data-mo-image-update-header' in node.props)[0];
+    const [heading, controls] = header.children;
+    assert.equal(text(heading), title);
+    const [assistant, help] = controls.children;
+    assert.equal(assistant.props.className, button(view(), '编辑').props.className);
+    assert.equal(assistant.children[0].type, 'svg');
+    assert.equal(assistant.children[1], 'AI配置助手');
+    assert.match(help.props.className, /helpButton/);
+    assert.equal(help.children[0], '?');
+    help.props.ref.current = { getBoundingClientRect: () => ({ left: 10, top: 25, bottom: 41 }) };
+    help.props.onPointerEnter();
+    const tip = list(view(), node => node.props.role === 'tooltip')[0];
+    assert.equal(text(tip), 'AI配置助手可以指导小白快速配置模型，但需要消耗对话模型的额度');
+    help.props.onPointerLeave();
+    assistant.props.onClick();
+    assert.match(text(dialog()), /提供商名称或网址/);
+    assert.equal(confirm().props.disabled, true);
+    const provider = kind === 'video' ? 'https://bridge.example/docs/clip' : 'MiniMax';
+    fill('  ' + provider + '  ');
+    field().props.onKeyDown({ key: 'Enter', nativeEvent: { isComposing: true } });
+    assert.deepEqual(events, []);
+    const click = confirm().props.onClick;
+    await Promise.all([click(), click()]);
+    assert.equal(dialog(), undefined);
+    assert.deepEqual(events.slice(0, 4), [['create', { workspaceId: 'current' }], ['using', 'new'], ['open', 'new'], 'close']);
+    assert.equal(events.length, 5);
+    assert.ok(events[4].startsWith('/mo-model-setup '));
+    assert.ok(events[4].includes(title) && events[4].includes(JSON.stringify(provider)));
+    assert.match(events[4], /请勿替我跳转、读取或修改设置/);
+    assert.deepEqual(writes, []);
+  });
+}
+
+for (const [label, roster, expected] of [
+  ['selectable', { presets: [{ id: 'ptc', isDefault: true }, { id: 'standard' }] }, 'standard'],
+  ['hidden legacy', { presets: [{ id: 'ptc' }], legacyIds: ['standard'], unavailable: { standard: { id: 'standard' } } }, 'standard'],
+  ['missing', { presets: [{ id: 'ptc' }] }, undefined],
+  ['broken', { presets: [{ id: 'standard', broken: 'unavailable' }] }, undefined],
+  ['offline', null, undefined]
+]) {
+  test(`setup uses a direct-tool session when standard is available (${label})`, async () => {
+    const { view, fill, confirm, events } = setupChatHarness('image', {
+      async listPresets() {
+        if (!roster) throw new Error('offline');
+        return { ok: true, value: roster };
+      }
+    });
+    button(view(), 'AI配置助手').props.onClick();
+    fill('Example Provider');
+    await confirm().props.onClick();
+    assert.deepEqual(events[0], ['create', { workspaceId: 'current', ...(expected && { agentPreset: expected }) }]);
+    assert.equal(events.length, 5);
+    assert.match(events[4], /^\/mo-model-setup /);
+  });
+}
+
+test('setup cancels cleanly and keeps input on create failure', async () => {
+  const { view, dialog, field, fill, confirm, events } = setupChatHarness('image', { failCreate: true });
+  button(view(), 'AI配置助手').props.onClick();
+  for (const value of ['  ', 'sk-example', 'https://relay.example/?api_key=private', 'example /mo-video-read now']) {
+    fill(value);
+    assert.equal(confirm().props.disabled, true);
+    await confirm().props.onClick();
+  }
+  button(dialog(), '取消').props.onClick();
+  assert.equal(dialog(), undefined);
+  assert.deepEqual(events, []);
+  button(view(), 'AI配置助手').props.onClick();
+  assert.equal(field().props.value, '');
+  fill('OpenAI');
+  await confirm().props.onClick();
+  assert.equal(field().props.value, 'OpenAI');
+  assert.equal(confirm().props.disabled, false);
+  assert.match(text(dialog()), /未能启动配置助手/);
+  assert.equal(events.length, 1);
+});
+
+test('setup send failure keeps a retry draft only in the new conversation', async () => {
+  let draft;
+  const { view, field, fill, client } = setupChatHarness('audio', {
+    send: async () => { throw new Error('offline'); },
+    input: { requestDraftInitialization(binding, options) {
+      draft = { id: binding.sessionId, ...options };
+      return 'applied';
+    } }
+  });
+  button(view(), 'AI配置助手').props.onClick();
+  fill('ElevenLabs');
+  field().props.onKeyDown({ key: 'Enter', preventDefault() {} });
+  await tick();
+  assert.equal(draft.id, 'new');
+  assert.equal(draft.whenDraftExists, 'keep');
+  assert.match(draft.prompt, /^\/mo-model-setup .*音频模型.*ElevenLabs/);
+  assert.match(client.toastQueue.current().text, /点击发送/);
 });
 
 test('DSH Go can identify the Anything image settings and picker when the old image plugin registers its slots', () => {
@@ -1605,6 +1736,10 @@ test('preset models share the input/output sections and apply defaults without o
     const inputBox = (name) => list(input(), (node) => node.props['data-param-box'] === name)[0];
     const boxLock = (name, key = name) => list(inputBox(name).children[0], (node) => node.props['data-lock-key'] === key)[0];
     for (const box of list(input(), (node) => node.props['data-param-box'])) {
+      if (box.props['data-param-box'] === 'capabilities') {
+        assert.equal(list(box, node => node.props['data-mo-canvas-mode'] === modelId)[0].props.disabled, false);
+        continue;
+      }
       const [lock] = list(box.children[0], (node) => node.props['data-lock-key']);
       assert.ok(lock, box.props['data-param-box']);
       assert.equal(lock.props['aria-pressed'], 'true');
@@ -2176,7 +2311,7 @@ test('canvas batch keeps unknown aliases and model parameters on media settings 
     view();
     await tick();
     button(view(),'编辑').props.onClick();
-    button(view(),'一键配置画布').props.onClick();
+    button(view(),'批量匹配能力').props.onClick();
     await list(view(),node=>node.type==='form')[0].props.onSubmit({preventDefault(){}});
     const saved=writes[0].config.providers[0].modelOptions;
     assert.equal(saved['ep-88888'].canvasCapabilities.mode,'auto');
@@ -2267,6 +2402,85 @@ test('image settings hide unsupported capabilities and leave a submenu if its ca
   assert.equal(list(current, (node) => node.props.role === 'menuitemradio').length, 0);
 });
 
+test('Codex keeps the compact model entry visible for all empty media categories', async () => {
+  const empty = { providers: [], active: { providerId: '', model: '' } };
+  const { seat, clickOutside, writes } = loadClient({
+    codexSelector: true, imageConfig: { ...empty, defaults: image.defaults }, audioConfig: empty, videoConfig: empty
+  });
+  seat();
+  await tick();
+  for (const [category, title] of [['图像', '生图模型'], ['音频', '音频模型'], ['视频', '视频模型']]) {
+    trigger(seat()).props.onClick();
+    button(seat(), category).props.onClick();
+    const tree = seat();
+    const card = list(tree, node => 'data-mo-media-codex-card' in node.props)[0];
+    const popup = list(tree, node => 'data-mo-media-codex-popover' in node.props)[0];
+    assert.equal(card.props.style.height, 58);
+    assert.equal(popup.props.style['--cmes-height'], card.props.style.height + 'px');
+    assert.equal(list(card, node => node.props.role === 'slider').length, 0);
+    assert.ok(codexSettingsButton(card));
+    assert.equal(list(card, node => node.props.className === 'cmes-star').length, 1);
+    const link = button(card, title);
+    assert.equal(link.props.className, 'cmes-modelLink');
+    link.props.onClick();
+    assert.ok(text(seat()).includes('还没有模型，去“设置 → ' + title + '”添加'));
+    list(seat(), node => 'data-mo-media-back' in node.props)[0].props.onClick();
+    assert.ok(button(seat(), title));
+    clickOutside();
+  }
+  assert.equal(writes.length, 0);
+});
+
+test('the Codex star edits the right preset library without a concrete audio or video model', async () => {
+  const empty = { providers: [], active: { providerId: '', model: '' } };
+  const { seat, writes } = loadClient({
+    codexSelector: true, audioConfig: empty, videoConfig: { ...video, active: { ...video.active, model: 'auto' } }
+  });
+  seat();
+  await tick();
+  const openPresets = (category) => {
+    trigger(seat()).props.onClick();
+    button(seat(), category).props.onClick();
+    const star = list(seat(), node => node.props.className === 'cmes-tool cmes-fast')[0];
+    assert.equal(star.props['aria-label'], '编辑提示词预设');
+    assert.equal(star.props['aria-haspopup'], 'dialog');
+    star.props.onClick();
+    const dialog = list(seat(), node => node.type === 'dialog')[0];
+    assert.ok(text(dialog).includes(category + '模型 · 提示词预设'));
+    return dialog;
+  };
+  const audioEditor = openPresets('音频');
+  list(audioEditor, node => node.props['aria-label'] === '新增预设')[0].props.onClick();
+  list(seat(), node => node.type === 'input').at(-1).props.onChange({ target: { value: '配音' } });
+  list(seat(), node => node.type === 'textarea').at(-1).props.onChange({ target: { value: '台词 {prompt}' } });
+  await button(seat(), '保存').props.onClick();
+  await tick();
+  button(seat(), '关闭').props.onClick();
+  assert.doesNotMatch(text(openPresets('视频')), /配音/);
+  button(seat(), '关闭').props.onClick();
+  assert.match(text(openPresets('音频')), /配音/);
+  assert.equal(writes.length, 0, 'editing the library must not change any provider or model selection');
+});
+
+test('choosing a first Codex model expands the compact card and restores its rail', async () => {
+  const { seat, writes } = loadClient({ codexSelector: true, audioConfig: { ...audio, active: { providerId: '', model: '' } } });
+  seat();
+  await tick();
+  trigger(seat()).props.onClick();
+  button(seat(), '音频').props.onClick();
+  button(seat(), '音频模型').props.onClick();
+  button(seat(), 'Audio provider').props.onClick();
+  button(seat(), 'Audio 2').props.onClick();
+  await tick();
+  const tree = seat();
+  const card = list(tree, node => 'data-mo-media-codex-card' in node.props)[0];
+  assert.equal(card.props.style?.height, undefined);
+  assert.equal(list(tree, node => 'data-mo-media-codex-popover' in node.props)[0].props.style['--cmes-height'], '104px');
+  assert.match(text(card), /Audio 2/);
+  assert.equal(list(card, node => node.props.role === 'slider').length, 1);
+  assert.deepEqual(writes[0].config.active, { providerId: 'audio1', model: 'audio-2' });
+});
+
 test('the Codex media category uses reference rows and models without quality stay locked at Ultra', async () => {
   const { seat, writes, clickOutside } = loadClient({ codexSelector: true });
   const marked = (tree, marker) => list(tree, (node) => marker in node.props)[0];
@@ -2295,6 +2509,8 @@ test('the Codex media category uses reference rows and models without quality st
     const star = list(card, (node) => node.props.className === 'cmes-star')[0];
     assert.equal(list(star, (node) => node.type === 'path').length, 3);
     assert.equal(rail().props['aria-valuetext'], 'Ultra');
+    assert.equal(rail().props.style['--cmes-slide'], '0s');
+    assert.notEqual(list(card, node => node.props.className === 'cmes-fill')[0].props.style?.transition, 'none');
     assert.equal(rail().props['aria-disabled'], true);
     assert.equal(rail().props.onPointerDown, undefined);
     assert.equal(rail().props.onKeyDown, undefined);
@@ -2614,12 +2830,29 @@ test('Codex quality rail handles refreshed capabilities while a level is being d
   trigger(seat()).props.onClick();
   button(seat(), '图像').props.onClick();
   const slider = () => list(seat(), (node) => node.props.role === 'slider')[0];
-  slider().props.onPointerMove({ clientX: 199, pointerId: 7, currentTarget: {
+  assert.equal(list(seat(), node => node.props.className === 'cmes-infinity').length, 0);
+  slider().props.onPointerDown({ button: 0, pointerId: 7, currentTarget: { setPointerCapture() {}, focus() {} } });
+  assert.equal(slider().props['data-pressed'], '');
+  assert.equal(slider().props.className, 'cmes-rail', 'the knob responds to press before dragging');
+  const props = slider().props;
+  const styles = new Map(), classes = new Set();
+  props.ref.current = {
+    style: { setProperty: (key, val) => styles.set(key, val), removeProperty: key => styles.delete(key) },
+    classList: { add: key => classes.add(key), remove: key => classes.delete(key) }
+  };
+  props.onPointerMove({ clientX: 199, pointerId: 7, currentTarget: {
     getBoundingClientRect: () => ({ left: 0, width: 200 }), hasPointerCapture: () => true
   } });
+  assert.equal(styles.get('--cmes-live'), '1');
+  assert.ok(classes.has('dragging'));
   offer(['low', 'high']);
   assert.equal(slider().props['aria-valuenow'], slider().props['aria-valuemax']);
   assert.equal(slider().props['aria-valuetext'], 'Ultra');
+  slider().props.onPointerCancel();
+  assert.equal(styles.size, 0);
+  assert.equal(classes.size, 0);
+  assert.equal(slider().props['data-pressed'], undefined);
+  assert.equal(slider().props.className, 'cmes-rail');
 });
 
 test('the category star follows the selected model prompt setting', async () => {
@@ -2729,7 +2962,9 @@ test('Codex settings use separate configuration and other settings pages with sh
     click(category);
     assert.equal(heading(), '');
     const gear = codexSettingsButton(seat());
-    assert.equal(gear.props.title, '设置');
+    assert.equal(gear.props['aria-label'], '设置');
+    assert.equal(gear.props.title, undefined);
+    assert.equal(typeof gear.props.onPointerEnter, 'function');
     gear.props.onClick();
     assert.equal(heading(), '设置');
     assert.deepEqual(list(seat(), (node) => node.props.role === 'menuitem').map(text).map((label) => label.trim()),

@@ -230,6 +230,16 @@ test('the DSH media tools save images, audio, and video in their own directories
   const exec = (callId, toolSet = {}) => ({ callId, toolSet, agent: { session }, concludeTurn: () => concluded.add(callId) });
   const audioTool = tools.get('mo_audio_generate');
   const speechArgs = { prompt: '  Read these words.  ', options: { voice: 'requested' } };
+  const videoTool = tools.get('mo_video_generate');
+  const programStep = { toolStep: {}, agent: { session: { ...session, id: 'program-step' } } };
+  await mediaSettings.execute({}, { ...programStep, callId: 'read-both' });
+  for (const [tool, args] of [[audioTool, speechArgs], [videoTool, { prompt: 'Wind over grass.' }]]) {
+    const blocked = await tool.execute(args, { ...programStep, callId: tool.name });
+    assert.equal(blocked.needsSettings, true, tool.name);
+    assert.equal(blocked.settings, undefined, tool.name);
+    assert.equal(calls.length, 0);
+  }
+
   const first = exec('a-settings');
   const handoff = await audioTool.execute(speechArgs, first);
   assert.equal(handoff.needsSettings, true);
@@ -273,7 +283,6 @@ test('the DSH media tools save images, audio, and video in their own directories
   events.get('tools/result')(audioExec, { isError: false });
   assert.equal(presented[0].value.files[0].path, spoken.path);
 
-  const videoTool = tools.get('mo_video_generate');
   const videoEdit = tools.get('mo_video_edit');
   const audioEdit = tools.get('mo_audio_edit');
   assert.ok(tools.has('mo_video_read'));

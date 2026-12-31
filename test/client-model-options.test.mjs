@@ -976,15 +976,31 @@ test('canvas match is opt-in on a locked preset, independently saved, and protec
     node => node.props?.['data-mo-canvas-' + marker] === value)[0];
   const id = 'gpt-image-2.5-flare';
   assert.equal(find('mode', id).props.value,'inherit');
+  assert.equal(find('settings', id).props['data-param-box'], 'capabilities');
+  assert.equal(find('field', 'images'), undefined);
+  assert.match(textOf(find('settings', id)).join(''), /Suggested profile · GPT Image/);
   assert.equal(find('detect', id).props.disabled,false);
   find('detect', id).props.onClick(fakeEvent());
   assert.equal(find('mode', id).props.value,'auto');
-  assert.equal(find('field','images').props.value,16);
-  assert.equal(find('field','mask').props.checked,true);
-  assert.equal(find('field','negative').props.checked,false);
+  assert.match(textOf(find('settings', id)).join(''), /GPT Image/);
+  assert.doesNotMatch(textOf(find('settings', id)).join(''), /Max reference images|Text-only generation|Inpainting/);
+  assert.equal(find('field','mask'), undefined);
+  assert.equal(find('detect',id), undefined);
   find('mode', id).props.onChange({target:{value:'manual'}});
+  assert.equal(find('field','images').props.value,16);
+  const setting = marker => findAll(harness.renderRoot(), node => node.props?.[marker] === id)[0];
+  assert.equal(setting('data-mo-mask-input').props.checked,true);
+  assert.equal(setting('data-mo-outpaint-input').props.checked,true);
+  for (const key of ['mask', 'outpaint', 'negative', 'generate']) assert.equal(find('field',key), undefined);
+  assert.equal(find('support','images'), undefined);
+  assert.ok(findAll(paramBox(harness.renderRoot(), 'image'), n => n.props?.['data-mo-canvas-field'] === 'images').length);
+  const required = () => findAll(harness.renderRoot(), n => n.props?.['data-mo-require-image'] !== undefined)[0];
+  required().props.onChange({target:{checked:true}});
+  assert.equal(required().props.checked,true);
+  required().props.onChange({target:{checked:false}});
   find('field','images').props.onChange({target:{value:'2'}});
-  find('field','mask').props.onChange({target:{checked:false}});
+  setting('data-mo-mask-input').props.onChange({target:{checked:false}});
+  assert.equal(setting('data-mo-outpaint-input').props.checked,true);
   find('batch','image').props.onClick();
   assert.equal(find('field','images').props.value,2);
   const config = normalizeConfig(await saveAndPosted(harness));
@@ -2010,15 +2026,14 @@ test('三张表的最后一列表头统一是「操作」并居中', async () =>
   assert.deepEqual(lastTexts, ['Actions', 'Actions', 'Actions'], '三张表的最后一列表头一致');
 });
 
-test('方框顺序：常规 → 模型 → 各 enum 方框（按表里的顺序）→ 尺寸 → 质量 → 参考图', async () => {
+test('模型参数框之后依次显示参考图、蒙版和模型能力', async () => {
   const { harness } = await openEditor(ENUM_CONFIG);
   const opened = openModelPanel(harness);
   const body = panelBody(opened);
   assert.ok(body, '模型选项面板的框体在');
   assert.deepEqual(findAll(body, (node) => node.props && node.props['data-param-box'])
     .map((node) => node.props['data-param-box']),
-  ['common', 'model', 'enum:1', 'enum:4', 'size', 'quality', 'image'],
-  '常规表 → 模型框 → enum 各自成框（按表里顺序）→ 尺寸 / 质量 / 参考图照旧在最后');
+  ['common', 'model', 'enum:1', 'enum:4', 'size', 'quality', 'image', 'mask', 'outpaint', 'capabilities']);
 });
 
 test('方框标题用正文主色（主题自适应），不再是次要灰', async () => {
@@ -2026,7 +2041,7 @@ test('方框标题用正文主色（主题自适应），不再是次要灰', as
   const opened = openModelPanel(harness);
   const boxes = findAll(opened, (node) => node.props && node.props['data-param-box']);
   assert.deepEqual(boxes.map((node) => node.props['data-param-box']),
-    ['common', 'model', 'enum:1', 'enum:4', 'size', 'quality', 'image'],
+    ['common', 'model', 'enum:1', 'enum:4', 'size', 'quality', 'image', 'mask', 'outpaint', 'capabilities'],
     '常规 / 模型 / 各 enum / 尺寸 / 质量 / 参考图的方框都检查');
   for (const box of boxes) {
     const key = box.props['data-param-box'];
@@ -3603,7 +3618,7 @@ test('质量是一个独立方框：和尺寸同级、标题行带锁、占满�
   const body = panelBody(opened);
   assert.ok(body, '模型选项面板的框体在');
   const order = findAll(body, (node) => node.props && node.props['data-param-box']).map((node) => node.props['data-param-box']);
-  assert.deepEqual(order, ['common', 'model', 'size', 'quality', 'image']);
+  assert.deepEqual(order, ['common', 'model', 'size', 'quality', 'image', 'mask', 'outpaint', 'capabilities']);
 });
 
 test('没配过质量的模型：复选框不勾，参数名与挡位表整块不渲染', async () => {

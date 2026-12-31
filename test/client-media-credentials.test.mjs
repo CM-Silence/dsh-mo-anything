@@ -467,6 +467,29 @@ test('custom video frame and audio mappings live under special inputs and preser
   for (const [key, value] of Object.entries(request)) assert.equal(saved.request[key], value, key);
 });
 
+test('音视频请求地址与 API 协议共用下拉样式，选完预设仍可手填', () => {
+  for (const [kind, presetPath] of [['video', '/v1/videos'], ['audio', '/v1/audio/speech']]) {
+    const { render } = loadClient();
+    const props = { kind, provider: providerOf('custom-' + kind, { presetId: '', baseUrl: 'https://example.test',
+      request: { path: '/create', body: '{}' } }) };
+    const find = match => list(render(props), match)[0];
+    const input = () => find(n => n.props.name === 'route-generate');
+    const select = () => find(n => n.type === 'select' && n.props['aria-label'] === 'media.requestPath');
+    const protocol = find(n => 'data-mo-image-protocol' in n.props);
+    assert.equal(input().props.list, undefined);
+    assert.equal(input().props.className, protocol.props.className);
+    assert.equal(select().props.className, protocol.props.className);
+    assert.ok(list(select(), n => n.type === 'option' && n.props.value === presetPath).length);
+    assert.equal(input().props.value, '/create');
+    select().props.onChange({ target: { value: presetPath } });
+    assert.equal(input().props.value, presetPath);
+    assert.equal(select().props.value, presetPath);
+    input().props.onChange({ target: { value: '/custom' } });
+    assert.equal(input().props.value, '/custom');
+    assert.equal(select().props.value, '');
+  }
+});
+
 test('changing a model input preset preserves other fields, transport, output and sibling models', () => {
   for (const kind of ['video', 'audio']) {
     const { render } = loadClient();
@@ -476,10 +499,7 @@ test('changing a model input preset preserves other fields, transport, output an
     const props = { kind, provider: providerOf('custom-' + kind, { presetId: '', baseUrl: 'https://example.test',
       models: ['first', 'second'], request }), onSave(value) { saved = value; } };
     const find = match => list(render(props), match)[0];
-    const route = find(n => n.props.name === 'route-generate');
-    const routeList = find(n => n.type === 'datalist' && n.props.id === route.props.list);
-    assert.ok(list(routeList, n => n.props.value === (kind === 'video' ? '/v1/videos' : '/v1/audio/speech')).length);
-    assert.equal(route.props.value, '/create');
+    assert.equal(find(n => n.props.name === 'route-generate').props.value, '/create');
     find(n => n.props['aria-label'] === 'form.transport').props.onChange({ target: { value: 'multipart' } });
     find(n => n.props['aria-label'] === 'form.modelOptions 1').props.onClick({ currentTarget: { focus() {} } });
     const preset = find(n => n.props['data-mo-input-preset'] === kind);

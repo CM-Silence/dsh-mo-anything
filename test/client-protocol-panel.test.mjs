@@ -1946,6 +1946,16 @@ test('选中自定义时给出三个输入框', () => {
   assert.equal(byName('route-generate').props.value, 'https://g.example/v1/images/generations');
   assert.equal(byName('route-edit').props.value, '');
   assert.equal(byName('route-models').props.value, '');
+  const protocol = protocolPanelControls(node)['API 协议'];
+  for (const key of ['generate', 'edit', 'models']) {
+    const picker = collect(node, item => item.props['data-mo-route-picker'] === key)[0];
+    const select = collect(picker, item => item.type === 'select')[0];
+    const input = byName('route-' + key);
+    assert.equal(input.props.list, undefined);
+    assert.equal(input.props.className, protocol.props.className);
+    assert.equal(select.props.className, protocol.props.className);
+    assert.ok(collect(select, item => item.type === 'option' && item.props.value).length);
+  }
   // 自定义协议的地址是自己填的：问号里显示的就是填了什么，空着的说「不支持」。
   const help = routeHelpOf(node);
   assert.ok(help);
@@ -2704,6 +2714,10 @@ test('蒙版和 InfCanvas 同属特殊输入，切换自定义上传编码时保
   expandModelOptions(client, provider, render);
   const group = () => collect(render(), item => item.props['data-mo-special-inputs'] === 'm')[0];
   const mask = () => collect(group(), item => item.props['data-mo-mask-input'] === 'm')[0];
+  const outpaint = () => collect(group(), item => item.props['data-mo-outpaint-input'] === 'm')[0];
+  const maskBox = () => collect(group(), item => item.props['data-param-box'] === 'mask')[0];
+  assert.ok(maskBox().props.style.border);
+  assert.equal(collect(maskBox(), item => item.type === 'input' || item.type === 'select').length, 1);
   assert.equal(mask().props.checked, false);
   assert.ok(!mask().props.disabled);
   assert.equal(collect(group(), item => item.props['data-mo-canvas-settings'] !== undefined).length, 1);
@@ -2714,12 +2728,24 @@ test('蒙版和 InfCanvas 同属特殊输入，切换自定义上传编码时保
   field('as').props.onChange({ target: { value: 'base64' } });
   field('format').props.onChange({ target: { value: 'white' } });
   field('name').props.onChange({ target: { value: 'input.mask' } });
+  assert.equal(outpaint().props.checked, false);
+  outpaint().props.onChange({ target: { checked: true } });
+  assert.equal(collect(group(), item => item.props['aria-label'] === 'form.mask.name').length, 1);
+  mask().props.onChange({ target: { checked: false } });
+  assert.equal(outpaint().props.checked, true);
+  assert.equal(field('name').props.value, 'input.mask');
+  outpaint().props.onChange({ target: { checked: false } });
+  for (const key of ['name', 'format', 'as']) assert.equal(field(key), undefined);
+  mask().props.onChange({ target: { checked: true } });
+  assert.equal(field('name').props.value, 'input.mask');
   await collect(render(), item => item.type === 'button' && text(item).join('').includes('form.save')).pop().props.onClick();
   assert.equal(saved.operations.edit.transport, 'json');
   assert.equal(saved.operations.generate.output, 'binary');
   assert.equal(saved.operations.edit.output, 'relay-images');
   assert.deepEqual(JSON.parse(JSON.stringify(saved.modelOptions.m.mask)),
     { enabled: true, as: 'base64', format: 'white', name: 'input.mask' });
+  assert.equal(saved.modelOptions.m.canvasCapabilities.mask, true);
+  assert.equal(saved.modelOptions.m.canvasCapabilities.outpaint, false);
   assert.equal(saved.modelOptions.other, undefined);
 });
 
